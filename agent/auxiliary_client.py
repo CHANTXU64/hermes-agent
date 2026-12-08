@@ -3241,6 +3241,16 @@ def _is_overloaded_error(exc: Exception) -> bool:
     return _contains_any(str(exc).lower(), _OVERLOADED_PATTERNS)
 
 
+_CAPACITY_SERVER_STATUSES = frozenset({503, 529})
+
+
+def _is_capacity_server_error(exc: Exception) -> bool:
+    """503/529: the provider says it cannot take the request right now (relay pool cooling down after
+    an upstream 429, provider overloaded). Fork: once the same-provider transient retries are spent,
+    this reaches the task's fallback chain; other 5xx (500/502/504) keep retry-then-raise."""
+    return _exc_http_status(exc) in _CAPACITY_SERVER_STATUSES
+
+
 def _is_rate_limit_error(exc: Exception) -> bool:
     """429 rate limit (not billing/quota, which _is_payment_error owns).
 
@@ -7443,6 +7453,8 @@ _FALLBACK_REASONS: tuple[tuple[Callable[[Exception], bool], str], ...] = (
     (_is_invalid_aux_response_error, "invalid provider response"),
     # A status-less in-stream ``error`` event (SSE committed 200) is a route failure (#101538).
     (_is_statusless_structured_provider_error, "structured provider error"),
+    # Fork: capacity 503/529 only (label matches upstream's overloaded verdict); 500/502/504 stay out.
+    (_is_capacity_server_error, "provider overloaded"),
     # Before the connection-error rung (its superset): a full-budget timeout must be named as one, or
     # a slow local model reads as an unreachable endpoint (#89445).
     (_is_timeout_error, "request timed out"), (_is_connection_error, "connection error"),

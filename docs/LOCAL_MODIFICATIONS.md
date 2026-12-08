@@ -183,6 +183,37 @@ scripts/run_tests.sh tests/fork/test_daily_heartbeat.py tests/fork/test_todo_fil
 - Last validated: upstream inspected `2f21d29f4446134b51b7e6b1d2f515502bc0ae5e`; Fork base `694d9251cd17ece85cdb758c9adb64ea6434385b` plus working changes. Local validation only; running Gateway requires user-controlled restart.
 - Feature docs: none — focused contracts and deployment-specific task instructions suffice.
 
+### Auxiliary capacity 503/529 reaches the configured fallback chain
+
+- ID: `auxiliary-capacity-5xx-fallback`
+- Status: active
+- Depends on: none (uses the existing auxiliary recovery ladder and candidate quarantine)
+- Source boundary: logical-only
+
+Files / touchpoints:
+- `agent/auxiliary_client.py` — `_is_capacity_server_error` (status 503/529) plus one `_FALLBACK_REASONS` entry labelled `provider overloaded`; shared hotspot.
+- `agent/auxiliary_health.py` — `provider overloaded` gets the short transient candidate quarantine.
+- `tests/fork/test_auxiliary_capacity_5xx_fallback.py` — real local HTTP relay with a temporary `HERMES_HOME` config.
+
+Intent / invariants:
+- A relay (Sub2API) answers 503 "Service temporarily unavailable" when every account for a model is cooling down after an upstream 429. Approval and other auxiliary tasks with `auxiliary.<task>.fallback_chain` must use that chain after the same-provider transient retries (`auxiliary.transient_retries`) are spent, instead of escalating straight to the user.
+- Only 503 and 529 qualify. 500/502/504 keep retry-then-raise by explicit user decision; do not widen to all 5xx.
+- Existing explicit-provider gates are unchanged: with no task chain, only the existing main-agent net may run. Main conversation fallback is untouched.
+
+Merge decision:
+- Preserve when: the upstream auxiliary ladder still raises after transient retries on a 503/529.
+- Drop when: upstream (its `auxiliary_error_policy.fallback_label` rewrite labels overloaded verdicts `provider overloaded`) is merged and the tests above still pass with this patch removed — but check that upstream does not also send 500/502/504 to the chain (it labels them `server error`); if it does, ask the user before accepting.
+- Ask user when: upstream fallback admits additional 5xx statuses or changes the same-provider retry budget before fallback.
+
+Verification:
+```bash
+scripts/run_tests.sh tests/fork/test_auxiliary_capacity_5xx_fallback.py tests/agent/test_auxiliary_fallback_multihop.py tests/agent/test_auxiliary_auth_rung_fallthrough.py
+```
+
+- Upstream status: partially upstreamed — upstream main `3c45ea7dfd` labels 503/529 `provider overloaded` and 500/502/504 `server error`, both fallback-eligible; the Fork keeps only the capacity pair.
+- Last validated: upstream inspected `3c45ea7dfd`; Fork base `4997433aba` plus working changes. Running Gateway requires user-controlled restart.
+- Feature docs: none — single-rung change.
+
 ### 1. Hindsight Chinese / Unicode support
 
 Status: active in the external Hindsight plugin Fork (moved out of Hermes core 2026-09-24)
