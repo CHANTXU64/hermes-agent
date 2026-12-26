@@ -10,20 +10,44 @@ import logging
 import sys
 from typing import Any, Optional
 
+from agent.context_engine.host import (
+    PENDING_CONTEXT_ENGINE_NOTIFICATION, CompactionLifecycle, DeferredEngineNotice,
+)
+
 logger = logging.getLogger("agent.conversation_compression")
 _MAX_PERSISTENT_COMPRESSION_CONTEXT_CHARS = 64_000
-_PENDING_COMPRESSION_LIFECYCLE_FINISH = "_pending_compression_lifecycle_finish"
 
 
-def has_pending_finish(agent: Any) -> bool:
-    return callable(getattr(agent, _PENDING_COMPRESSION_LIFECYCLE_FINISH, None))
+class ContinuityCompaction(CompactionLifecycle):
+    """Use the host lease's single terminal edge, including exceptions and cancellation."""
+
+    continuity: CompressionLifecycle | None = None
+
+    def complete(self, *, force_terminal: bool = False) -> None:
+        observer, self.continuity = self.continuity, None
+        try:
+            if observer is not None:
+                observer.finish()
+        finally:
+            super().complete(force_terminal=force_terminal)
 
 
-def finalize_pending_finish(agent: Any, *, committed: bool) -> bool:
-    """Consume once even when the outer host transaction was rolled back."""
-    pending = getattr(agent, _PENDING_COMPRESSION_LIFECYCLE_FINISH, None)
-    setattr(agent, _PENDING_COMPRESSION_LIFECYCLE_FINISH, None)
-    return bool(pending(committed)) if callable(pending) else False
+class _ContinuityNotice(DeferredEngineNotice):
+    """The host owns the slot, duplicate check, settlement and engine attempt."""
+
+    def __init__(self, agent, finish):
+        pending = getattr(agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, None)
+        super().__init__(agent)
+        if isinstance(pending, DeferredEngineNotice):
+            self.notify, self.attempt = pending.notify, pending.attempt
+        self.finish = finish
+
+    def settle(self, committed: bool) -> bool:
+        try:
+            delivered = self.finish(committed)
+        finally:
+            notified = super().settle(committed)
+        return delivered or notified
 
 
 class CompressionLifecycle:
@@ -183,6 +207,6 @@ class CompressionLifecycle:
                     reason if committed else "outer_commit_aborted",
                 )
 
-            setattr(self.agent, _PENDING_COMPRESSION_LIFECYCLE_FINISH, _finalize_outer_commit)
+            setattr(self.agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, _ContinuityNotice(self.agent, _finalize_outer_commit))
             return
         self._publish_finish(outcome, reason)

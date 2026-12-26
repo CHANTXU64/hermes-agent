@@ -60,7 +60,7 @@ from agent.system_prompt import RequestState
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
 from fork_features.request_fork.compression_lifecycle import (
-    CompressionLifecycle, finalize_pending_finish, has_pending_finish,
+    CompressionLifecycle, ContinuityCompaction,
 )
 from process_identity import holder_namespace_token
 from session_rules.turns import is_non_user_runtime_context_message
@@ -2383,9 +2383,7 @@ def finalize_context_engine_compression_notification(agent: Any, *, committed: b
     """Emit or discard a deferred notification; repeated calls are no-ops."""
     pending = getattr(agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, None)
     setattr(agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, None)
-    fork_notified = finalize_pending_finish(agent, committed=committed)
-    engine_notified = pending.settle(committed) if isinstance(pending, DeferredEngineNotice) else False
-    return fork_notified or engine_notified
+    return pending.settle(committed) if isinstance(pending, DeferredEngineNotice) else False
 
 
 class _CompressionLease:
@@ -3631,12 +3629,14 @@ def _run_summary_phase(
     agent: Any, messages: list, *, lease: _CompressionLease, in_place: bool, checkpoint_required: bool,
     approx_tokens: Optional[int], focus_topic: Optional[str], force: bool, bypass_cooldown: bool,
     commit_fence: Optional[CompressionCommitFence], hard_cancel_event: Any, system_message: str,
-    attempt: _Attempt, lifecycle: CompactionLifecycle, fork_lifecycle: CompressionLifecycle,
+    attempt: _Attempt, lifecycle: ContinuityCompaction,
     fresh_summary: bool = False, verbatim_tail: Optional[list] = None,
 ) -> _SummaryPhase:
     """Adopt a grown durable parent, gather memory context and run the summarizer.
     A hard cancel restores the compressor snapshot + live list, records a stall backoff while the lease is
     still held, and aborts; any other failure restores the live list, releases the lease and re-raises."""
+    fork_lifecycle = lifecycle.continuity
+    assert fork_lifecycle is not None
     pre_msg_count = len(messages)
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
     live_snapshot = None
@@ -3692,7 +3692,6 @@ def _run_summary_phase(
             # session lease or retain an in-memory transcript mutation.
             _restore_messages_snapshot(messages, live_snapshot)
             _stop_heartbeat("context compression rollback failed")
-            fork_lifecycle.finish()
             lease.release()
             _emit_aborted_attempt_telemetry(
                 agent, attempt.started_at, f"rollback:{type(_rollback_exc).__name__}", attempt.seed
@@ -3707,7 +3706,6 @@ def _run_summary_phase(
         )
         _stop_heartbeat("context compression cancelled")
         fork_lifecycle.set_outcome("aborted", "explicit_interrupt")
-        fork_lifecycle.finish()
         lease.release()
         # Only the user's stop is ``explicit_interrupt`` (counted skipped); a host timeout cancels the fence
         # without setting the stop event, and that is a real failure (hygiene 30 s budget, 600 s ceiling).
@@ -3723,7 +3721,6 @@ def _run_summary_phase(
     except BaseException as _compress_exc:
         _restore_messages_snapshot(messages, live_snapshot)
         _stop_heartbeat("context compression failed")
-        fork_lifecycle.finish()
         lease.release()
         _emit_aborted_attempt_telemetry(
             agent, attempt.started_at, f"exception:{error_type_name(_compress_exc)}", attempt.seed
@@ -3771,8 +3768,7 @@ def _begin_compression_attempt(
     early-returns, so a stale value cannot make a later no-op look like lock contention;
     ``_last_compression_attempt_in_place=None`` means aborted/no boundary for
     ``conversation_history_after_compression()``."""
-    if defer_notification and (has_pending_finish(agent) or
-            isinstance(getattr(agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, None), DeferredEngineNotice)):
+    if defer_notification and isinstance(getattr(agent, PENDING_CONTEXT_ENGINE_NOTIFICATION, None), DeferredEngineNotice):
         raise RuntimeError("a compression notification is already pending")
     snapshot = _snapshot_compressor_attempt_state(agent.context_compressor)
     generation = _claim_compressor_attempt(agent.context_compressor)
@@ -3835,7 +3831,7 @@ def _refresh_main_credential(agent: Any) -> None:
 def _announce_compression_start(
     agent: Any, *, message_count: int, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool,
     deferred: bool,
-) -> CompactionLifecycle:
+) -> ContinuityCompaction:
     """Log the attempt, emit the (engine-customisable) compacting status, return the lifecycle."""
     logger.info(
         "context compression started: session=%s messages=%d tokens=~%s model=%s focus=%r", agent.session_id or "none",
@@ -3849,7 +3845,7 @@ def _announce_compression_start(
         )
     if status:
         agent._emit_status(status)
-    return CompactionLifecycle(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
+    return ContinuityCompaction(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
 
 
 def compress_context(
@@ -3997,7 +3993,7 @@ def compress_context(
     _hard_cancel_event = getattr(agent, "_hard_interrupt_requested", None)
     # From here the returned list may be an adopted longer one: every exit but the commit's left the chat as it was.
     agent._last_compression_outcome = CompressionOutcome("unchanged")
-    fork_lifecycle = CompressionLifecycle(
+    fork_lifecycle = lifecycle.continuity = CompressionLifecycle(
         agent, attempt_id=attempt.seed["attempt_id"], in_place=in_place,
         trigger_source="manual" if force else "auto", request_fork=request_fork,
         request_fork_rematerializer=request_fork_rematerializer, commit_fence=commit_fence,
@@ -4007,7 +4003,7 @@ def compress_context(
         agent, messages, lease=lease, in_place=in_place, checkpoint_required=checkpoint_required,
         approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, bypass_cooldown=bypass_cooldown,
         commit_fence=commit_fence, hard_cancel_event=_hard_cancel_event, system_message=system_message, attempt=attempt,
-        lifecycle=lifecycle, fork_lifecycle=fork_lifecycle, verbatim_tail=verbatim_tail, fresh_summary=bool(verbatim_tail),  # ``here N`` picked its boundary: write its summary, splice no prepared one
+        lifecycle=lifecycle, verbatim_tail=verbatim_tail, fresh_summary=bool(verbatim_tail),  # ``here N`` picked its boundary: write its summary, splice no prepared one
     )
     if phase.abort_prompt is not None:
         return phase.messages, phase.abort_prompt
@@ -4154,13 +4150,10 @@ def compress_context(
     finally:
         # Release the old lock after rotation bookkeeping so a waking contender sees the new session id.
         try:
-            fork_lifecycle.finish()
+            lease.release()
         finally:
-            try:
-                lease.release()
-            finally:
-                if _commit_fence_entered:
-                    commit_fence.finish_commit()
+            if _commit_fence_entered:
+                commit_fence.finish_commit()
 
 
 __all__ = [

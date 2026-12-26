@@ -139,7 +139,7 @@ def _branch_message(msg: dict):
     row["tool_calls"] = tuple(row["tool_calls"] or ())
     row["data_use"] = tuple(row["data_use"] or ())
     return NewMessage(role=msg.get("role", "user"), tool_name=msg.get("tool_name") or msg.get("name"),
-                      api_content=extract_api_content_sidecar(msg), **row)
+                      api_content=extract_api_content_sidecar(msg), display_metadata={"_branch_copy": True}, **row)
 
 
 def _parse_resume_args(raw: str) -> tuple[bool, bool, bool, str, str | None]:

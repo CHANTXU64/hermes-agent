@@ -569,8 +569,9 @@ What changed:
   previous real recall are evaluated by the frozen P5 prompt through the
   standard `auxiliary.hindsight_recall_preprocessor` task. Its configurable
   provider/model/timeout defaults remain `openai-codex / gpt-5.6-luna / 30s`.
-  A primary request, response-model validation, or strict-output parse failure
-  tries only this task's configured `fallback_chain`; every usable entry must
+  Race the primary with one explicit alternate from this task's `fallback_chain`.
+  Only the first validated model response and strict parse may trigger retrieval.
+  Never wait for a losing call to finish or let it publish. Every usable entry must
   name an explicit provider and model, with dynamic, main-chat, and bare custom
   routes rejected before generic resolution. Generic provider discovery and the
   main chat model remain disabled. A fallback on another provider does not
@@ -628,14 +629,14 @@ What changed:
   repopulate a new or rewound session.
 - External memory providers may declare a complete synchronous prefetch budget.
   Providers without a declaration retain upstream's generic 8-second fail-open
-  guard. Hindsight declares the sum of its bounded stages: the configured P5
-  primary timeout, the largest valid timeout of any configured fallback model,
+  guard. Hindsight declares the sum of its bounded stages: the larger of the P5
+  primary and alternate timeouts (one parallel stage),
   up to two sequential `recall_sync_timeout_seconds` windows, and a 1-second
   outer-guard scheduling margin. A fallback entry without its own timeout uses
   the primary P5 timeout. The second recall covers the branch where a
   P5-generated query fails with no old results and the provider retries the
   current query. With the current 30-second primary, 30-second fallback, and
-  10-second recall settings the outer guard is 81 seconds, so it no longer
+  10-second recall settings the outer guard is 51 seconds, so it no longer
   truncates the fallback model or either recall stage.
 - If the outer guard still times out, `MemoryManager` invokes the provider's
   non-blocking timeout hook. Hindsight invalidates only the abandoned
@@ -2396,19 +2397,12 @@ Current compatibility contract (fixed upstream `56560c3fe5`):
 - The original implementation and dated validation below document provenance; their
   Tirith and repeat-denial statements are historical only.
 
-Current context contract (2026-11-05, supersedes the latest-turn-only context below):
-- Authorization evidence is a chronological history built from the messages still in
-  the agent's current context window: real user messages, completed Clarify
-  question/answer pairs (including multi-question results), and non-Clarify agent
-  tool calls with full arguments. Assistant prose, reasoning, tool outputs, and
-  Clarify invocations themselves are excluded. Only user messages and Clarify
-  answers can authorize or prohibit; tool calls are untrusted reference context.
-- Known limitation, not fixed: this is not an independent session transcript. After
-  context compression, earlier user prohibitions and tool calls folded into the
-  summary no longer reach the reviewer, and the provider cache restarts from the
-  rewritten point. In-flight replay after compression keeps the previous contract's
-  behavior (a duplicate user entry with the runtime header, or the merged form
-  filtered out).
+Current context contract (supersedes the 2026-11-05 current-window-only contract):
+- ID: `current-turn-smart-approval`; source boundary: logical-only; depends on the host conversation store.
+- Branch copies are not consent: honor the official fork row boundary (also set by `gateway/platforms/api_server.py`), or the copy marker stamped by `gateway/slash_commands_session.py` and `hermes_cli/cli_commands_mixin.py`. For legacy copies compare source identity, never relative clock order; escalate unmarked detached branches with no verifiable boundary. Recover carried user text or structured Clarify questions only through matching durable identity and payload, never summary text. Unknown UIDs alone cannot authorize after destructive replacement.
+- `fork_features/approval/history.py` uses the verified compression lineage and display transcript. Cache only per agent/store/session, invalidate on rewrite, rotation or rewind. Include unpublished human turns and completed Clarify answers. Never inherit a different branch or delegate's transcript. Explicitly escalate a failed history read.
+- Keep user evidence stable before the volatile commands; order complete current tool arguments by the number of preceding evidence entries. Tool calls, summaries, injected notes and assistant prose cannot authorize. Later user corrections prevail. Do not promise provider cache hits.
+- Preserve until upstream matches these boundaries. Ask before truncation, scope changes or altering what counts as authorization. Verify `tests/fork_features/approval/test_durable_history.py` and `tests/fork_features/approval` on the real store and both dispatch paths.
 - The 2026-11-04/05 replay comparison (603 unique cases, 14 sessions, 9 profiles;
   manual escalations 14 -> 1, none stricter) read full SessionDB transcripts without
   compression, so it reflects pre-compression behavior only.
@@ -2670,7 +2664,9 @@ Upstream status: partially upstreamed. Official denial handling accepted; eviden
 - ID: `provider-native-long-task-continuity-request-fork`
 - Source boundary: logical-only
 
-Status: active fork maintenance; owner confirmed preservation in the isolated upgrade candidate on 2026-10-29. The candidate is not deployed; full upgraded host/plugin continuity verification remains pending.
+Status: active. `fork_features/request_fork/compression_lifecycle.py` binds the terminal observer to the host `CompactionLifecycle.complete` and uses the single official `DeferredEngineNotice` slot. Preserve the early pending check before claiming an attempt. Do not restore a second pending slot, per-error finish calls or a separate finalizer. `post_compaction` alone cannot acknowledge an outer rollback or inject a checkpoint before commit.
+
+Verification: `tests/fork_features/test_compression_lifecycle.py`, `tests/agent/test_compression_boundary_hook.py`, `tests/agent/test_context_engine_host_binding.py` and `tests/agent/test_manual_compression_commit_outcome.py` cover joint notification, supersession, persistence and manual settlement.
 
 Current merge boundary:
 - The prepared request is built on private state, without committing a persistent turn, consuming one-shot controls or recording an actual send. Physical capture occurs at the SDK boundary and must not block sending. Pass the original per-turn system addition to compression, never the assembled prompt.

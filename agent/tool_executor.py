@@ -97,14 +97,15 @@ def build_smart_approval_context(messages: list) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def _fork_smart_approval_scope(messages: list):
+def _fork_smart_approval_scope(messages: list, agent=None):
+    from fork_features.approval.history import with_history
     from fork_features.approval.policy import reset_smart_approval_context, set_smart_approval_context
 
     try:
-        context = build_smart_approval_context(messages)
+        context = build_smart_approval_context(with_history(agent, messages))
     except Exception:
         logger.warning("Could not project Smart Approval user context", exc_info=True)
-        context = {"history": []}
+        context = {"history": [], "history_unavailable": True}
     token = set_smart_approval_context(context)
     try:
         yield
@@ -1639,7 +1640,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     transcript lists them in original call order (``agent.tool_batch_publication``).
     ``finalize=False`` skips end-of-batch budget enforcement and /steer injection (the
     segmented dispatcher owns turn-end work)."""
-    with _fork_smart_approval_scope(messages):
+    with _fork_smart_approval_scope(messages, agent):
         _execute_tool_calls_concurrent(agent, assistant_message, messages, effective_task_id, api_call_count, finalize=finalize)
 
 
@@ -1926,7 +1927,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
-        with _fork_smart_approval_scope(messages), terminal_approval_batch(agent, calls, messages, effective_task_id):
+        with _fork_smart_approval_scope(messages, agent), terminal_approval_batch(agent, calls, messages, effective_task_id):
             _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
         if getattr(agent, "_incremental_persistence_failed", False):
             return

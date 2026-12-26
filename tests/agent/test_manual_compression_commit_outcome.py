@@ -108,9 +108,9 @@ def test_a_discarded_fallback_is_not_reported_as_used(chat):
         agent.context_compressor._compression_working_attempt_generation = attempt.generation + 1
         return real(agent, *a, attempt=attempt, **kw)
 
-    real, stored = cc._candidate_rejected, conversation(chat.store, SID)
+    real, stored = cc._candidate_rejection_reason, conversation(chat.store, SID)
     with patch("agent.context_compressor.call_llm", _no_summary), \
-            patch.object(cc, "_candidate_rejected", newer_attempt_began):
+            patch.object(cc, "_candidate_rejection_reason", newer_attempt_began):
         result = _compress(chat)
     assert chat.agent.context_compressor._last_summary_fallback_used is True  # the stale flag the report must ignore
     assert conversation(chat.store, SID) == stored and not result.committed and result.removed == 0

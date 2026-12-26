@@ -321,10 +321,19 @@ def test_failed_command_re_gates_later_prepared_approvals(tmp_path, monkeypatch)
     errors = []
     agent._flush_messages_to_session_db = lambda *a, **kw: True
 
-    def started(call_id, name, args):
-        executed.append((call_id, args["command"]))
+    # tool_start_callback announces dispatch BEFORE the live guard. A quick
+    # first command can put both notifications inside the polling interval.
+    # Observe actual backend entry instead, preserving the real shell effects.
+    from terminal_backends.local import LocalEnvironment
+    execute = LocalEnvironment.execute
+    call_ids = {command: key for key, command in commands.items()}
 
-    agent.tool_start_callback = started
+    def tracked(env, command, *args, **kwargs):
+        if command in call_ids:
+            executed.append((call_ids[command], command))
+        return execute(env, command, *args, **kwargs)
+
+    monkeypatch.setattr(LocalEnvironment, "execute", tracked)
 
     def run():
         try:
@@ -357,6 +366,7 @@ def test_failed_command_re_gates_later_prepared_approvals(tmp_path, monkeypatch)
             regated = published.get(timeout=10)
             assert regated["command"] == commands["later"]
             assert regated["request_id"] != later_request["request_id"]
+            assert executed == [("failing", commands["failing"])]
             assert not effect.exists()
             assert approval.resolve_gateway_approval(key, "once", request_id=regated["request_id"]) == 1
 

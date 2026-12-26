@@ -2680,8 +2680,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             lineage_kind=SessionLineageKind.BRANCH))
         await sessions.end(source_id, "branched")
         rows = await store.aio.messages.read_transcript(source_id)
-        await store.aio.messages.replace_transcript(
+        copied = await store.aio.messages.replace_transcript(
             fork_id, [NewMessage.from_live(row.as_wire_row()) for row in rows], ReplaceMode.DESTRUCTIVE)
+        # Same durable copy boundary as Desktop, independent of the parent's lifetime.
+        await sessions.patch_model_config(fork_id, {"_fork_after_row_id": max((r.id for r in copied.rows), default=0)})
         title = body.get("title")
         if title is None:
             base = source.get("title") or "fork"
