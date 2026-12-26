@@ -148,7 +148,7 @@ def test_freeze_accepts_sdk_transform_bypassed_physical_request(monkeypatch):
 def test_frozen_responses_request_reaches_transport_without_second_conversion(
     monkeypatch,
 ):
-    import agent.codex_runtime as codex_runtime
+    from agent import codex_runtime
 
     agent = _Agent()
     body = {
@@ -224,7 +224,7 @@ def test_frozen_responses_request_reaches_transport_without_second_conversion(
 
 
 def test_request_fork_logs_prompt_cache_usage(monkeypatch, caplog):
-    import agent.codex_runtime as codex_runtime
+    from agent import codex_runtime
 
     agent = _Agent()
     monkeypatch.setattr(
@@ -271,7 +271,7 @@ def test_request_fork_logs_prompt_cache_usage(monkeypatch, caplog):
 def test_request_fork_uses_host_api_attempt_limit_for_transient_connection_errors(
     monkeypatch,
 ):
-    import agent.codex_runtime as codex_runtime
+    from agent import codex_runtime
     agent = _Agent()
     agent._api_max_retries = 4
     transport_attempts = []
@@ -315,7 +315,7 @@ def test_capture_current_is_available_only_inside_host_lifecycle_scope():
 
 
 def test_request_fork_snapshot_is_enabled_only_for_verified_codex_path(monkeypatch):
-    import hermes_cli.lifecycle as lifecycle
+    from hermes_cli import lifecycle
 
     monkeypatch.setattr(
         lifecycle,
@@ -341,7 +341,7 @@ def test_request_fork_snapshot_is_enabled_only_for_verified_codex_path(monkeypat
 
 
 def test_in_flight_fork_owns_client_independent_of_parent_close(monkeypatch):
-    import agent.codex_runtime as codex_runtime
+    from agent import codex_runtime
 
     started = threading.Event()
     release = threading.Event()
@@ -397,7 +397,7 @@ def test_in_flight_fork_owns_client_independent_of_parent_close(monkeypatch):
 
 
 def test_request_fork_callbacks_do_not_retain_or_reread_parent_agent(monkeypatch):
-    import agent.codex_runtime as codex_runtime
+    from agent import codex_runtime
 
     agent = _Agent()
     agent.provider = "captured-provider"
@@ -470,8 +470,8 @@ def test_out_of_turn_snapshot_uses_full_history_cached_system_and_final_tools(
 ):
     import copy
 
-    import fork_features.request_fork as request_fork
-    import hermes_cli.lifecycle as lifecycle
+    from fork_features import request_fork
+    from hermes_cli import lifecycle
 
     monkeypatch.setattr(
         lifecycle,
@@ -649,7 +649,7 @@ def test_adopt_rematerialization_splices_only_new_rows_into_prepared_body():
 
 
 def test_out_of_turn_multimodal_snapshot_fails_closed_without_building(monkeypatch):
-    import hermes_cli.lifecycle as lifecycle
+    from hermes_cli import lifecycle
 
     monkeypatch.setattr(
         lifecycle,

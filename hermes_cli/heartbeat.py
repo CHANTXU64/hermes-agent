@@ -1,7 +1,7 @@
 """Session heartbeats — recurring re-entry prompts for the current session.
 
 Session-scoped and in-process (CLI or gateway must be running); durable cross-process scheduling stays
-``hermes cron``. Invariants (mirrors goals.py): injection is a plain user message — no system-prompt
+``hermes cron``. Invariants (mirrors hermes_cli/goals/): injection is a plain user message — no system-prompt
 mutation or toolset swap, so prompt caching stays intact — and a real user message always wins:
 heartbeats only fire into an idle session with an empty input queue."""
 
@@ -48,11 +48,16 @@ def parse_interval(text: str) -> Optional[int]:
 
     None when not an interval; below ``MIN_INTERVAL_SECONDS`` returns -1 so callers can tell "too small" apart.
     """
-    m = _INTERVAL_RE.match(text) if text else None
-    if not m:
+    seconds = interval_seconds(text)
+    if seconds is None:
         return None
-    seconds = int(float(m.group(1)) * _UNIT_SECONDS[m.group(2).lower()])
     return -1 if seconds < MIN_INTERVAL_SECONDS else seconds
+
+
+def interval_seconds(text: str) -> Optional[int]:
+    """``10m`` / ``1.5h`` / ``every 90 minutes`` → seconds with no floor (``/loop`` takes the same spellings)."""
+    m = _INTERVAL_RE.match(text) if text else None
+    return int(float(m.group(1)) * _UNIT_SECONDS[m.group(2).lower()]) if m else None
 
 
 def format_interval(seconds: int) -> str:
@@ -72,9 +77,6 @@ class HeartbeatState:
     created_at: float = 0.0
     last_fired_at: float = 0.0
     fire_count: int = 0
-    daily_times: tuple[str, ...] = ()
-    timezone: str = ""
-    weekend_times: Optional[tuple[str, ...]] = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -82,51 +84,24 @@ class HeartbeatState:
     @classmethod
     def from_json(cls, raw: str) -> HeartbeatState:
         data = json.loads(raw)
-        state = cls(**{name: coerce(data.get(name) or default) for name, (coerce, default) in _STATE_FIELDS.items()})
-        if data.get("daily_times"):
-            from fork_features.daily_heartbeat import validate_daily
-            state.timezone = data.get("timezone", "")
-            state.daily_times = validate_daily(data["daily_times"], state.timezone)
-            if data.get("weekend_times") is not None:
-                state.weekend_times = validate_daily(data["weekend_times"], state.timezone)
-        return state
-
-    def schedule_label(self) -> str:
-        if self.daily_times:
-            if self.weekend_times is not None:
-                return (f"Mon-Fri {','.join(self.daily_times)}; "
-                        f"Sat-Sun {','.join(self.weekend_times)} ({self.timezone})")
-            return f"daily {','.join(self.daily_times)} ({self.timezone})"
-        return f"every {format_interval(self.interval_seconds)}"
-
-    def next_fire_at(self, now: Optional[float] = None) -> float:
-        anchor = self.last_fired_at or self.created_at
-        if self.daily_times:
-            from fork_features.daily_heartbeat import next_daily_after
-            return next_daily_after(anchor, self.daily_times, self.timezone, self.weekend_times,
-                                    time.time() if now is None else now)
-        return anchor + self.interval_seconds
+        return cls(**{name: coerce(data.get(name) or default) for name, (coerce, default) in _STATE_FIELDS.items()})
 
     def is_due(self, now: Optional[float] = None) -> bool:
-        if self.status != "active" or not self.prompt or (not self.daily_times and self.interval_seconds <= 0):
+        if self.status != "active" or not self.prompt or self.interval_seconds <= 0:
             return False
-        now = time.time() if now is None else now
-        return now >= self.next_fire_at(now)
+        return (time.time() if now is None else now) - (self.last_fired_at or self.created_at) >= self.interval_seconds
 
     def render_prompt(self) -> str:
-        if self.daily_times:
-            return HEARTBEAT_PROMPT_TEMPLATE.replace("fires every {interval}", "fires {interval}").format(
-                interval=self.schedule_label(), prompt=self.prompt)
         return HEARTBEAT_PROMPT_TEMPLATE.format(interval=format_interval(self.interval_seconds), prompt=self.prompt)
 
 
 def _get_session_db() -> Optional[Any]:
-    """Persistence goes through the goals module's per-HERMES_HOME cached SessionDB (one shared connection)."""
+    """Persistence goes through the goals module's per-HERMES_HOME cached store handle (one shared handle)."""
     try:
-        from hermes_cli.goals import _get_session_db as _goals_db
+        from hermes_cli.goals.manager import _get_session_db as _goals_db
         return _goals_db()
     except Exception as exc:  # pragma: no cover
-        logger.debug("HeartbeatManager: SessionDB bootstrap failed (%s)", exc)
+        logger.debug("HeartbeatManager: store bootstrap failed (%s)", exc)
         return None
 
 
@@ -139,7 +114,7 @@ def load_heartbeat(session_id: str) -> Optional[HeartbeatState]:
     if db is None:
         return None
     try:
-        raw = db.get_meta(_META_PREFIX + session_id)
+        raw = db.state_meta.get(_META_PREFIX + session_id)
     except Exception as exc:
         logger.debug("HeartbeatManager: get_meta failed: %s", exc)
         return None
@@ -151,17 +126,23 @@ def load_heartbeat(session_id: str) -> Optional[HeartbeatState]:
     return None if state is None or state.status == "cleared" else state
 
 
-def store_has_active_heartbeat(db: Any) -> bool:
-    """True when *db* holds an ACTIVE ``heartbeat:*`` row — or one that cannot be parsed (unknown, so
+def store_active_heartbeat_ids(db: Any) -> Optional[set[str]]:
+    """Session IDs of ACTIVE ``heartbeat:*`` rows in *db*; None when a row cannot be parsed (unknown, so
     the caller keeps its full sweep). ``clear``/``pause`` keep their rows (status ``cleared``/``paused``),
     so key existence alone is not "active". Read errors propagate: "unavailable" is the caller's call."""
-    for _key, raw in db.list_meta_prefix(_META_PREFIX):
+    active: set[str] = set()
+    for entry in db.state_meta.list_prefix(_META_PREFIX):
         try:
-            if HeartbeatState.from_json(raw).status == "active":
-                return True
-        except Exception:
-            return True
-    return False
+            if HeartbeatState.from_json(entry.value).status == "active":
+                active.add(entry.key[len(_META_PREFIX):])
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+    return active
+
+
+def store_has_active_heartbeat(db: Any) -> bool:
+    active = store_active_heartbeat_ids(db)
+    return active is None or bool(active)
 
 
 def save_heartbeat(session_id: str, state: HeartbeatState) -> None:
@@ -169,11 +150,11 @@ def save_heartbeat(session_id: str, state: HeartbeatState) -> None:
         return
     db = _get_session_db()
     if db is None:
-        from hermes_cli.goals import _warn_dropped_write
+        from hermes_cli.goals.manager import _warn_dropped_write
         _warn_dropped_write("HeartbeatManager", "heartbeat", session_id)
         return
     try:
-        db.set_meta(_META_PREFIX + session_id, state.to_json())
+        db.state_meta.set(_META_PREFIX + session_id, state.to_json())
     except Exception as exc:
         logger.debug("HeartbeatManager: set_meta failed: %s", exc)
 
@@ -204,30 +185,13 @@ class HeartbeatManager:
         s = self._state
         if s is None:
             return "No heartbeat. Set one with /heartbeat every <interval> <prompt>."
-        schedule = s.schedule_label()
+        every = format_interval(s.interval_seconds)
         fired = f", fired {s.fire_count}×" if s.fire_count else ""
         if s.status == "active":
-            next_in = max(0, int(s.next_fire_at() - time.time()))
-            return f"♥ Heartbeat ({schedule}, next in ~{next_in}s{fired}): {s.prompt}"
+            next_in = max(0, int((s.last_fired_at or s.created_at) + s.interval_seconds - time.time()))
+            return f"♥ Heartbeat (every {every}, next in ~{next_in}s{fired}): {s.prompt}"
         icon = "⏸ " if s.status == "paused" else ""
-        return f"{icon}Heartbeat ({s.status}, {schedule}{fired}): {s.prompt}"
-
-    def set_daily(self, prompt: str, daily_times, timezone: str, *, weekend_times=None) -> HeartbeatState:
-        from fork_features.daily_heartbeat import validate_daily
-        times = validate_daily(daily_times, timezone)
-        weekends = validate_daily(weekend_times, timezone) if weekend_times is not None else None
-        prompt = (prompt or "").strip()
-        if not prompt:
-            raise ValueError("heartbeat prompt is empty")
-        current = self._state
-        if (current and current.status == "active" and current.prompt == prompt
-                and current.daily_times == times and current.timezone == timezone
-                and current.weekend_times == weekends):
-            return current  # Repeated quick-enable must not reset an already-due tick.
-        self._state = HeartbeatState(prompt=prompt, interval_seconds=0, daily_times=times,
-                                     timezone=timezone, weekend_times=weekends, created_at=time.time())
-        save_heartbeat(self.session_id, self._state)
-        return self._state
+        return f"{icon}Heartbeat ({s.status}, every {every}{fired}): {s.prompt}"
 
     def set(self, prompt: str, interval_seconds: int) -> HeartbeatState:
         prompt = (prompt or "").strip()

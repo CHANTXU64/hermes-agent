@@ -24,7 +24,7 @@ def test_bundled_qwen_stt_auto_registers_and_owns_public_dispatch(
     from agent import transcription_registry
     import hermes_cli.plugins as plugins_module
     from hermes_cli.plugins import PluginManager
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
 
     hermes_home = Path(os.environ["HERMES_HOME"])
     (hermes_home / "config.yaml").write_text(

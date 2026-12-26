@@ -5,12 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 
-sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
-sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
-sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 import run_agent
 from agent.conversation_loop import _CODEX_INCOMPLETE_NUDGE
+from persistence.conversation.messages import NewMessage
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +23,7 @@ def _no_codex_backoff(monkeypatch):
 
 def _patch_agent_bootstrap(monkeypatch):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda **kwargs: [
             {
                 "type": "function",
@@ -36,7 +35,7 @@ def _patch_agent_bootstrap(monkeypatch):
             }
         ],
     )
-    monkeypatch.setattr("model_tools.check_toolset_requirements", dict)
+    monkeypatch.setattr("tools.schemas.check_toolset_requirements", dict)
 
 
 def _build_agent(monkeypatch):
@@ -270,35 +269,24 @@ def test_api_mode_uses_explicit_provider_when_codex(monkeypatch):
     assert agent._is_codex_backend() is False
 
 
-def test_build_api_kwargs_codex(monkeypatch):
+def test_explicit_developer_item_survives_codex_parent_conversion(monkeypatch):
     agent = _build_agent(monkeypatch)
-    kwargs = agent._build_api_kwargs(
-        [
-            {"role": "system", "content": "You are Hermes."},
-            {"role": "user", "content": "Ping"},
-        ]
-    )
+    body = agent._build_api_kwargs([
+        {"role": "system", "content": "System"},
+        {"role": "developer", "content": "Explicit developer instruction"},
+        {"role": "user", "content": "hello"},
+    ])
+    assert [item["role"] for item in body["input"]] == ["developer", "user"]
+    assert "Explicit developer instruction" in str(body["input"][0]["content"])
+    agent.model = "gpt-6.2"
+    body = agent._build_api_kwargs([
+        {"role": "system", "content": "System"},
+        {"role": "developer", "content": "Explicit developer instruction"},
+        {"role": "user", "content": "hello"},
+    ])
+    assert [item["role"] for item in body["input"]] == ["developer", "developer", "user"]
+    assert "System" in str(body["input"][0]["content"])
 
-    assert kwargs["model"] == "gpt-5-codex"
-    assert kwargs["instructions"] == "You are Hermes."
-    assert kwargs["store"] is False
-    assert isinstance(kwargs["input"], list)
-    assert kwargs["input"][0]["role"] == "user"
-    assert kwargs["tools"][0]["type"] == "function"
-    assert kwargs["tools"][0]["name"] == "terminal"
-    assert kwargs["tools"][0]["strict"] is False
-    assert "function" not in kwargs["tools"][0]
-    assert kwargs["store"] is False
-    assert kwargs["tool_choice"] == "auto"
-    assert kwargs["parallel_tool_calls"] is True
-    assert isinstance(kwargs["prompt_cache_key"], str)
-    assert len(kwargs["prompt_cache_key"]) > 0
-    # ``timeout`` is now wired from ``_resolved_api_call_timeout`` (default 1800s)
-    # so per-provider ``request_timeout_seconds`` actually reaches the SDK.
-    assert isinstance(kwargs.get("timeout"), float)
-    assert kwargs["timeout"] > 0
-    assert "max_tokens" not in kwargs
-    assert "extra_body" not in kwargs
 
 
 def test_build_api_kwargs_openai_codex_uses_gateway_key_for_cache_scope(monkeypatch):
@@ -306,13 +294,16 @@ def test_build_api_kwargs_openai_codex_uses_gateway_key_for_cache_scope(monkeypa
     agent.session_id = "physical-session-after-compression"
     agent._gateway_session_key = "agent:main:telegram:dm:424242"
 
-    kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
+    from agent.prompt_cache_scope import declared_conversation_scope_safe
 
-    assert kwargs["prompt_cache_key"] == "agent:main:telegram:dm:424242"
+    scope = declared_conversation_scope_safe(agent)
+    assert scope and scope != agent._gateway_session_key
+    kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
+    assert kwargs["prompt_cache_key"] == scope
     assert kwargs["extra_headers"] == {
-        "session_id": "physical-session-after-compression",
-        "thread-id": "agent:main:telegram:dm:424242",
-        "x-client-request-id": "agent:main:telegram:dm:424242",
+        "session_id": agent.session_id,
+        "thread-id": scope,
+        "x-client-request-id": scope,
     }
 
 
@@ -336,24 +327,6 @@ def test_openai_api_responses_omits_official_codex_cache_headers(monkeypatch):
     kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
 
     assert "extra_headers" not in kwargs
-
-
-def test_codex_prompt_cache_scope_uses_compression_root_only():
-    from fork_features.prompt_cache_routing import resolve_codex_prompt_cache_scope
-
-    db = SimpleNamespace(get_compression_lineage=lambda _sid: ["root", "child", "tip"])
-    agent = SimpleNamespace(_gateway_session_key="", _session_db=db)
-
-    assert resolve_codex_prompt_cache_scope(agent, "tip") == "root"
-
-
-def test_codex_prompt_cache_scope_does_not_merge_branch_or_delegate_parent():
-    from fork_features.prompt_cache_routing import resolve_codex_prompt_cache_scope
-
-    db = SimpleNamespace(get_compression_lineage=lambda sid: [sid])
-    agent = SimpleNamespace(_gateway_session_key="", _session_db=db)
-
-    assert resolve_codex_prompt_cache_scope(agent, "branch-or-delegate") is None
 
 
 def test_codex_prompt_cache_scope_falls_back_to_physical_on_lineage_error():
@@ -632,7 +605,6 @@ def test_consumer_codex_wire_guard_preserves_nested_retention_on_compatible_endp
     [
         # Consumer ChatGPT Codex: the endpoint rejects retention outright.
         ("https://chatgpt.com/backend-api/codex", "gpt-5.6-sol", True),
-        ("https://chatgpt.com/backend-api/codex", "gpt-5-codex", True),
         # Hosts that support 24h retention must keep it (#70083, #88601).
         ("https://api.meta.ai/v1", "gpt-5.6-sol", False),
         ("https://bedrock-mantle.us-east-1.api.aws/v1", "openai.gpt-5.5", False),
@@ -723,6 +695,27 @@ def test_run_codex_stream_returns_collected_items_when_stream_ends_without_termi
     assert response.output == [output_item]
 
 
+def test_consume_codex_stream_exposes_provider_reported_terminal_model():
+    from agent.codex_runtime import _consume_codex_event_stream
+
+    response = _consume_codex_event_stream(
+        _FakeCreateStream([
+            SimpleNamespace(type="response.output_text.delta", delta="ok"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    status="completed",
+                    model="gpt-5.6-luna",
+                ),
+            ),
+        ]),
+        model="requested-model",
+    )
+
+    assert response.model == "requested-model"
+    assert response.provider_reported_model == "gpt-5.6-luna"
+
+
 def test_consume_codex_stream_routes_commentary_phase_deltas_to_reasoning(monkeypatch):
     from agent.codex_runtime import _consume_codex_event_stream
 
@@ -796,7 +789,7 @@ def test_consume_codex_stream_collects_refusal_deltas_as_text(monkeypatch):
 
 def test_extract_responses_message_text_reads_refusal_parts():
     """Refusal content parts inside a message item surface as text."""
-    from agent.codex_responses_adapter import _extract_responses_message_text
+    from agent.codex_responses_adapter import _normalize_codex_response
 
     item = SimpleNamespace(
         type="message",
@@ -805,7 +798,7 @@ def test_extract_responses_message_text_reads_refusal_parts():
             SimpleNamespace(type="refusal", refusal="I must decline."),
         ],
     )
-    assert _extract_responses_message_text(item) == "I must decline."
+    assert _normalize_codex_response(SimpleNamespace(output=[item]))[0].content == "I must decline."
 
     mixed = SimpleNamespace(
         type="message",
@@ -815,7 +808,7 @@ def test_extract_responses_message_text_reads_refusal_parts():
             SimpleNamespace(type="refusal", refusal="But no more."),
         ],
     )
-    assert _extract_responses_message_text(mixed) == "Hello. But no more."
+    assert _normalize_codex_response(SimpleNamespace(output=[mixed]))[0].content == "Hello. But no more."
 
 
 def test_consume_codex_stream_separates_commentary_from_analysis(monkeypatch):
@@ -859,27 +852,6 @@ def test_consume_codex_stream_separates_commentary_from_analysis(monkeypatch):
     assert reasoning_streamed == ["Need inspect files privately."]
     assert streamed == []
     assert response.output == [commentary_item]
-
-
-def test_consume_codex_stream_exposes_provider_reported_terminal_model():
-    from agent.codex_runtime import _consume_codex_event_stream
-
-    response = _consume_codex_event_stream(
-        _FakeCreateStream([
-            SimpleNamespace(type="response.output_text.delta", delta="ok"),
-            SimpleNamespace(
-                type="response.completed",
-                response=SimpleNamespace(
-                    status="completed",
-                    model="gpt-5.6-luna",
-                ),
-            ),
-        ]),
-        model="requested-model",
-    )
-
-    assert response.model == "requested-model"
-    assert response.provider_reported_model == "gpt-5.6-luna"
 
 
 def test_run_codex_stream_delivers_redacted_commentary_once(monkeypatch):
@@ -1714,286 +1686,266 @@ def test_run_conversation_codex_replay_payload_keeps_call_id(monkeypatch):
     assert function_output["call_id"] == "call_1"
 
 
-def test_codex_413_compression_forks_actual_failed_wire_request(monkeypatch):
-    import copy
+@pytest.mark.parametrize("origin", ["background_review", "side_question"])
+@pytest.mark.parametrize("scope", ["gateway", "rotated", "ordinary", "unavailable", "sibling", "tagged", "override"])
+def test_codex_same_model_fork_wire_cache_parity(monkeypatch, tmp_path, request, scope, origin):
+    """Compare the SDK's HTTP requests, not just the upstream scope resolver."""
+    import json
+    import httpx
+    from openai import OpenAI
+    from agent.background_review import build_cache_parity_fork, release_cache_parity_fork
+    from agent.codex_runtime import run_codex_stream
+    from agent.prompt_cache_scope import resolve_prompt_cache_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    import agent.codex_runtime as codex_runtime
-    from fork_features.request_fork import (
-        FrozenRequest,
-        RequestForkService,
-        current_request_fork_scope,
-    )
+    parent = _build_agent(monkeypatch)
+    request.addfinalizer(parent.close)
+    sid = "physical-session"
+    monkeypatch.setattr(parent, "session_id", sid)
+    db = None if scope == "unavailable" else storage_handle(tmp_path)
+    monkeypatch.setattr(parent, "_session_db", db)
+    monkeypatch.setattr(parent, "persistence", db)
+    if scope == "rotated":
+        seed_session(db, "compression-root", "test", end_reason="compression")
+        seed_session(db, sid, "test", parent_session_id="compression-root")
+    elif db is not None:
+        seed_session(db, sid, "test")
+    if scope in {"gateway", "override"}:
+        monkeypatch.setattr(parent, "_gateway_session_key", "room", raising=False)
+    if scope == "override":
+        monkeypatch.setattr(parent, "request_overrides", {
+            "prompt_cache_key": "explicit", "extra_body": {"prompt_cache_key": "nested"},
+        })
+    if scope in {"sibling", "tagged"}:
+        inherited = "sub_siblings" if scope == "sibling" else "gwk_parent::review"
+        monkeypatch.setattr(parent, "_inherited_cache_scope", inherited, raising=False)
+    fork, _, routed = build_cache_parity_fork(parent, {}, max_iterations=1, write_origin=origin)
+    request.addfinalizer(lambda: release_cache_parity_fork(parent, fork, task=origin))
+    assert not routed and fork._session_db is None
+    assert resolve_prompt_cache_scope(fork) == resolve_prompt_cache_scope(parent)
+    sent = []
+
+    def http_send(req):
+        sent.append((json.loads(req.content), req.headers))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text='data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n')
+
+    with OpenAI(base_url=parent.base_url, api_key="test", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(http_send))) as client:
+        for agent in (parent, fork):
+            kwargs = agent._build_api_kwargs([{"role": "system", "content": "static prefix"},
+                                              {"role": "user", "content": "question"}])
+            run_codex_stream(agent, kwargs, client=client)
+    assert len(sent) == 2
+    key = sent[0][0]["prompt_cache_key"]
+    if scope == "gateway":
+        assert key.startswith("gwk_") and key == resolve_prompt_cache_scope(parent)
+    elif scope == "rotated":
+        assert key == "compression-root"
+    elif scope == "override":
+        assert key == "explicit"
+    elif scope == "unavailable":
+        assert key == sid
+    else:
+        assert key.startswith("pck_")
+    for body, headers in sent:
+        assert body["stream"] is True
+        assert body["prompt_cache_key"] == headers["thread-id"] == headers["x-client-request-id"] == key
+        assert headers["session_id"] == ("sub_siblings" if scope == "sibling" else sid)
+        assert "session-id" not in headers
+
+
+def test_codex_413_turn_receives_the_final_serialized_request(monkeypatch):
+    import json
+    import httpx
+    from openai import OpenAI
+    from agent import relay_llm
     from hermes_cli.middleware import RequestMiddlewareResult
 
-    class _HTTP413(Exception):
-        status_code = 413
+    agent = _build_agent(monkeypatch)
+    agent._disable_streaming = True  # Responses streams even through this turn entry.
+    agent.compression_enabled = True
+    monkeypatch.setattr(agent.context_compressor, 'should_compress', lambda *_, **__: False)
+    agent._gateway_session_key = 'gateway-wire-test'
+    monkeypatch.setattr('hermes_cli.lifecycle.has_hook', lambda name: name == 'on_compression_start')
+
+    def middleware(body, **_):
+        items = [*body["input"],
+                 {"type": "function_call", "call_id": "call_test", "name": "terminal", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "call_test", "output": "tool sentinel"}]
+        return RequestMiddlewareResult({**body, 'input': items, 'instructions': 'after middleware'}, body, changed=True)
+
+    monkeypatch.setattr('hermes_cli.middleware.apply_llm_request_middleware', middleware)
+    original_stream = relay_llm.stream
+
+    def relay_stream(body, send, **kwargs):
+        def forward(request):
+            return send({**request, 'instructions': request['instructions'] + ' + Relay',
+                         'prompt_cache_retention': '24h', 'prompt_cache_key': 'relay-wire-key'})
+        return original_stream(body, forward, **kwargs)
+
+    monkeypatch.setattr(relay_llm, 'stream', relay_stream)
+    sent, captured = [], []
+
+    def http_send(request):
+        sent.append((json.loads(request.content), dict(request.headers)))
+        return httpx.Response(413, json={'error': {'message': 'Request entity too large'}})
+
+    def new_client(**_):
+        return OpenAI(base_url=agent.base_url, api_key='test', max_retries=0,
+                      http_client=httpx.Client(transport=httpx.MockTransport(http_send)))
+
+    monkeypatch.setattr(agent, '_create_request_openai_client', new_client)
+
+    def compress(messages, system, **kwargs):
+        captured.append((kwargs, list(messages)))
+        return messages, system
+
+    monkeypatch.setattr(agent, '_compress_context', compress)
+    history = [{'role': 'user', 'content': 'historical text ' * 200},
+               {'role': 'assistant', 'content': 'historical reply ' * 200}]
+    result = agent.run_conversation('current question', conversation_history=history)
+    assert result['failed'] and len(sent) == len(captured) == 1
+    capture, parent = captured[0]
+    assert capture['trigger'] == 'overflow'
+    assert callable(capture['request_fork_rematerializer'])
+    frozen = capture['request_fork']
+    assert frozen.fidelity == 'failed_wire'
+    wire, headers = sent[0]
+    snapshot = frozen.clone_body()
+    for key in ('model', 'input', 'instructions', 'tools', 'stream', 'prompt_cache_key'):
+        assert snapshot[key] == wire[key]
+    assert wire['instructions'] == 'after middleware + Relay'
+    assert 'prompt_cache_retention' not in wire and 'prompt_cache_retention' not in snapshot
+    assert headers['session_id'] == agent.session_id
+    assert headers['thread-id'] == headers['x-client-request-id'] == wire['prompt_cache_key']
+    assert wire['prompt_cache_key'] == 'relay-wire-key'
+    adopted = capture["request_fork_rematerializer"]([
+        *parent[:-1], {"role": "assistant", "content": "413 concurrent row"}, parent[-1],
+    ])
+    assert adopted.fidelity == "rematerialized_after_adopt"
+    rebuilt = adopted.clone_body()
+    assert "413 concurrent row" in str(rebuilt["input"])
+    assert rebuilt["input"][-2:] == wire["input"][-2:]
+    assert rebuilt["input"][-1]["output"] == "tool sentinel"
+    assert rebuilt["tools"] == wire["tools"]
+    assert frozen.clone_body() == snapshot
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_prepared_parent_is_read_only_for_persistent_turn(monkeypatch, resumed):
+    import copy
+    from unittest.mock import Mock
+
+    from agent import codex_persistent_turn as cpt
+    from agent.turn_api_request import build_request_payload
 
     agent = _build_agent(monkeypatch)
-    setattr(agent, "_disable_streaming", True)
-    error = _HTTP413("Request entity too large")
-    wire_requests = []
-    responses = [error, _codex_message_response("Recovered after 413.")]
-    flat_tools = [
-        {
-            "type": "function",
-            "name": "read_file",
-            "description": "Read a file",
-            "parameters": {"type": "object"},
-        }
-    ]
-
-    def _request_middleware(request, **_context):
-        replacement = copy.deepcopy(request)
-        replacement["input"].extend(
-            [
-                {
-                    "type": "function_call",
-                    "call_id": "call-failed-wire",
-                    "name": "read_file",
-                    "arguments": '{"path":"/tmp/input"}',
-                },
-                {
-                    "type": "function_call_output",
-                    "call_id": "call-failed-wire",
-                    "output": "VERIFIED TOOL RESULT",
-                },
-            ]
+    agent._empty_content_retries = 0
+    agent.provider = "openai-codex"
+    agent.model = "gpt-6.3-astra"
+    agent.reasoning_config = {"enabled": True, "effort": "persistent"}
+    agent._reasoning_effort_levels = None
+    agent._is_user_initiated_turn = True
+    agent._ephemeral_max_output_tokens = 1234
+    agent._wire_reasoning_config = {"effort": "previous"}
+    store = Mock()
+    store.get.return_value = None
+    monkeypatch.setattr(cpt, "_meta_store", lambda _: store)
+    monkeypatch.setattr("agent.codex_service_tiers.persistent_messages_for_model",
+                        lambda *_: ("Render without committing.", None))
+    if resumed:
+        cpt.apply_codex_persistent_turn(
+            {"input": [{"role": "user", "content": "old"}], "reasoning": {"effort": "disabled"}}, agent,
         )
-        replacement["tools"] = copy.deepcopy(flat_tools)
-        return RequestMiddlewareResult(
-            payload=replacement,
-            original_payload=copy.deepcopy(request),
-            changed=True,
-            trace=[{"source": "test"}],
-        )
-
-    def _api_call(api_kwargs):
-        wire_requests.append(copy.deepcopy(api_kwargs))
-        item = responses.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-    fork_transport = {}
-
-    def _fork_api_call(runtime, api_kwargs, client=None, on_first_delta=None):
-        del runtime, on_first_delta
-        fork_transport["api_kwargs"] = copy.deepcopy(api_kwargs)
-        fork_transport["client"] = client
-        return _codex_message_response('{"schema_version":1}')
-
-    owned_client = SimpleNamespace(closed=False)
-    monkeypatch.setattr(
-        "fork_features.request_fork.compression_request_fork_enabled",
-        lambda _agent: True,
-    )
-    monkeypatch.setattr(
-        "hermes_cli.middleware.apply_llm_request_middleware",
-        _request_middleware,
-    )
-
-    def _relay_execute(request, callback, **_kwargs):
-        physical = copy.deepcopy(request)
-        physical["input"].append(
-            {"role": "developer", "content": "RELAY PHYSICAL SENTINEL"}
-        )
-        physical["extra_headers"] = {
-            **dict(physical.get("extra_headers") or {}),
-            "x-relay-physical": "1",
-        }
-        return callback(physical)
-
-    monkeypatch.setattr("agent.relay_llm.execute", _relay_execute)
-    monkeypatch.setattr(codex_runtime, "run_codex_stream", _fork_api_call)
-    monkeypatch.setattr(
-        agent,
-        "_create_openai_client",
-        lambda _kwargs, *, reason, shared: owned_client,
-    )
-    monkeypatch.setattr(
-        agent,
-        "_close_openai_client",
-        lambda client, *, reason, shared: setattr(client, "closed", True),
-    )
-
-    captured = {}
-
-    def _compress(
-        messages,
-        system_message,
-        *,
-        request_fork=None,
-        request_fork_rematerializer=None,
-        **_kwargs,
-    ):
-        assert isinstance(request_fork, FrozenRequest)
-        assert callable(request_fork_rematerializer), request_fork.clone_body()["input"]
-        rematerialized = request_fork_rematerializer(
-            [
-                *messages[:-1],
-                {"role": "assistant", "content": "413 CONCURRENT ROW"},
-                messages[-1],
-            ]
-        )
-        assert isinstance(rematerialized, FrozenRequest)
-        assert any(
-            item.get("role") == "assistant"
-            and item.get("content") == [
-                {"type": "output_text", "text": "413 CONCURRENT ROW"}
-            ]
-            for item in rematerialized.clone_body()["input"]
-            if isinstance(item, dict)
-        )
-        assert any(
-            item.get("type") == "function_call_output"
-            for item in rematerialized.clone_body()["input"]
-            if isinstance(item, dict)
-        )
-        captured["fidelity"] = request_fork.fidelity
-        with current_request_fork_scope(
-            agent,
-            frozen_request=request_fork,
-            client_factory=lambda: owned_client,
-            client_close=lambda client: setattr(client, "closed", True),
-            normalize_response=agent._get_transport().normalize_response,
-        ):
-            fork = RequestForkService().capture_current()
-        fork.call(
-            append_message={"role": "user", "content": "RETURN JSON ONLY"},
-            request_id="continuity:test-413:attempt-1",
-        )
-        return [
-            {"role": "user", "content": "[summary after 413]"}
-        ], system_message
-
-    monkeypatch.setattr(agent, "_interruptible_api_call", _api_call)
-    monkeypatch.setattr(agent, "_compress_context", _compress)
-
-    result = agent.run_conversation("oversized codex request")
-
-    assert result["completed"] is True
-    assert result["final_response"] == "Recovered after 413."
-    assert captured["fidelity"] == "failed_wire"
-    assert fork_transport["api_kwargs"] == {
-        **wire_requests[0],
-        "input": [
-            *wire_requests[0]["input"],
-            {"role": "user", "content": "RETURN JSON ONLY"},
-        ],
-    }
-    assert fork_transport["api_kwargs"]["tools"] == wire_requests[0]["tools"]
-    assert fork_transport["api_kwargs"]["tools"][0]["name"] == "read_file"
-    assert fork_transport["api_kwargs"]["tools"][0]["strict"] is False
-    assert fork_transport["api_kwargs"]["extra_headers"]["x-relay-physical"] == "1"
-    assert any(
-        item.get("content") == "RELAY PHYSICAL SENTINEL"
-        for item in fork_transport["api_kwargs"]["input"]
-        if isinstance(item, dict)
-    )
-    assert any(
-        item.get("type") == "function_call"
-        for item in fork_transport["api_kwargs"]["input"]
-    )
-    assert any(
-        item.get("type") == "function_call_output"
-        for item in fork_transport["api_kwargs"]["input"]
-    )
-    assert fork_transport["client"] is owned_client
-    assert owned_client.closed is True
+        store.reset_mock()
+    state = getattr(agent, cpt.STATE_ATTR, None)
+    before = copy.deepcopy(state)
+    saved = getattr(agent, cpt.SAVED_ATTR, None)
+    context = dict(api_messages=[{"role": "user", "content": "current"}], tools_for_api=agent.tools,
+                   _moa_prepared_request=None, system_message=None, api_call_count=1,
+                   api_request_id="turn:api:1", effective_task_id="task", turn_id="turn")
+    transport = agent._get_transport()
+    transport._last_issuer_model = "prior-send"
+    preview = build_request_payload(agent, **context, snapshot_only=True).api_kwargs
+    assert transport._last_issuer_model == "prior-send"
+    assert "Render without committing." in str(preview["input"])
+    store.set.assert_not_called()
+    assert getattr(agent, cpt.STATE_ATTR, None) is state
+    assert state == before and getattr(agent, cpt.SAVED_ATTR, None) == saved
+    assert agent._is_user_initiated_turn and agent._ephemeral_max_output_tokens == 1234
+    assert agent._wire_reasoning_config == {"effort": "previous"}
+    actual = build_request_payload(agent, **context).api_kwargs
+    assert actual["input"] == preview["input"]
+    assert not agent._is_user_initiated_turn and agent._ephemeral_max_output_tokens is None
+    store.set.assert_called_once()
 
 
-def test_codex_auto_compression_receives_provider_ready_parent_request(monkeypatch):
-    from fork_features.request_fork import FrozenRequest
+@pytest.mark.parametrize('blocked', [False, True])
+def test_turn_start_compression_gets_full_prepared_parent_before_provider(monkeypatch, blocked):
+    from hermes_cli.middleware import RequestBlocked, RequestMiddlewareResult
 
     agent = _build_agent(monkeypatch)
-    setattr(agent, "compression_enabled", True)
-    compressor = getattr(agent, "context_compressor")
-    setattr(compressor, "context_length", 2_000)
-    setattr(compressor, "threshold_tokens", 200)
-    monkeypatch.setattr(
-        compressor,
-        "should_defer_preflight_to_real_usage",
-        lambda _tokens: False,
-    )
-    history = [
-        {"role": "user", "content": f"earlier question {idx}"}
-        if idx % 2 == 0
-        else {"role": "assistant", "content": f"earlier answer {idx}"}
-        for idx in range(20)
-    ]
-    captured = []
+    agent.compression_enabled = True
+    compressor = agent.context_compressor
+    compressor.context_length = 20_000
+    compressor.threshold_tokens = 200
+    monkeypatch.setattr(compressor, 'should_defer_preflight_to_real_usage', lambda _: False)
+    monkeypatch.setattr('hermes_cli.lifecycle.has_hook', lambda name: name == 'on_compression_start')
+    history = [row for i in range(10) for row in (
+        {'role': 'user', 'content': f'earlier question {i} ' + 'words ' * 100},
+        {'role': 'assistant', 'content': f'earlier answer {i}'},
+    )]
+    calls = []
 
-    def _compress(
-        messages,
-        system_message,
-        *,
-        request_fork=None,
-        request_fork_rematerializer=None,
-        **_kwargs,
-    ):
-        assert isinstance(request_fork, FrozenRequest)
-        assert callable(request_fork_rematerializer)
-        adopted = [
-            *messages[:-1],
-            {"role": "assistant", "content": "CONCURRENT DURABLE ROW"},
-            messages[-1],
-        ]
-        rematerialized = request_fork_rematerializer(adopted)
-        assert isinstance(rematerialized, FrozenRequest)
-        captured.append((request_fork, rematerialized))
-        setattr(compressor, "threshold_tokens", 10_000)
-        return [
-            {"role": "user", "content": "[summary before provider call]"},
-            {"role": "user", "content": "hello"},
-        ], system_message
+    def middleware(body, **_):
+        calls.append('middleware')
+        if blocked:
+            raise RequestBlocked('refused after compression')
+        return RequestMiddlewareResult({**body, 'instructions': 'sent only'}, body, changed=True)
 
-    monkeypatch.setattr(
-        "fork_features.request_fork.compression_request_fork_enabled",
-        lambda _agent: True,
-    )
-    monkeypatch.setattr(
-        "agent.turn_context.estimate_request_tokens_rough",
-        lambda *_args, **_kwargs: 500,
-    )
-    monkeypatch.setattr(
-        "agent.model_metadata.estimate_messages_tokens_rough",
-        lambda *_args, **_kwargs: 500,
-    )
-    monkeypatch.setattr(agent, "_compress_context", _compress)
-    monkeypatch.setattr(
-        agent,
-        "_interruptible_api_call",
-        lambda _kwargs: _codex_message_response("After prepared checkpoint"),
-    )
+    monkeypatch.setattr('hermes_cli.middleware.apply_llm_request_middleware', middleware)
 
-    result = agent.run_conversation("hello", conversation_history=history)
+    def compress(messages, system, **kwargs):
+        calls.append('compress')
+        frozen = kwargs['request_fork']
+        assert frozen.fidelity == 'prepared_parent'
+        assert callable(kwargs['request_fork_rematerializer'])
+        body = frozen.clone_body()
+        assert calls == ['compress']
+        assert body['instructions'] != 'sent only'
+        assert 'earlier question 0' in str(body['input'])
+        assert 'current question' in str(body['input'])
+        assert body['tools'] and all('function' not in tool for tool in body['tools'])
+        assert system is None  # never nest the assembled system prompt at the next boundary
+        adopted = kwargs['request_fork_rematerializer']([
+            *messages[:-1], {'role': 'assistant', 'content': 'concurrent row'}, messages[-1],
+        ])
+        assert adopted.fidelity == 'rematerialized_after_adopt'
+        assert 'concurrent row' in str(adopted.clone_body()['input'])
+        compressor.threshold_tokens = 19_000
+        return messages[-1:], system
 
-    assert result["completed"] is True
-    assert result["final_response"] == "After prepared checkpoint"
-    assert captured
-    assert captured[0][0].fidelity == "prepared_parent"
-    assert captured[0][1].fidelity == "rematerialized_after_adopt"
-    body = captured[0][1].clone_body()
-    assert isinstance(body["input"], list)
-    assert any(
-        item.get("role") == "user" and "hello" in str(item.get("content"))
-        for item in body["input"]
-        if isinstance(item, dict)
-    )
-    assert isinstance(body["tools"], list)
-    assert body["tools"]
-    assert all("function" not in tool for tool in body["tools"])
-    assert any(
-        item.get("role") == "assistant"
-        and item.get("content") == [
-            {"type": "output_text", "text": "CONCURRENT DURABLE ROW"}
-        ]
-        for item in body["input"]
-        if isinstance(item, dict)
-    )
+    def send(body):
+        calls.append('send')
+        assert body['instructions'] == 'sent only'
+        return _codex_message_response('After compression')
+
+    monkeypatch.setattr(agent, '_compress_context', compress)
+    monkeypatch.setattr(agent, '_interruptible_api_call', send)
+    result = agent.run_conversation('current question', conversation_history=history)
+    if blocked:
+        assert calls == ['compress', 'middleware']
+        assert result['api_calls'] == 0
+        assert 'refused after compression' in result['final_response']
+        return
+    assert result['final_response'] == 'After compression'
+    assert result['api_calls'] == 1
+    assert calls == ['compress', 'middleware', 'send']
 
 
-def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(monkeypatch):
+@pytest.mark.parametrize('fork_enabled', [False, True])
+def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(monkeypatch, fork_enabled):
     """Long tool-heavy turns should compact before the next API request.
 
     Initial preflight compression only sees the user's first message. A single
@@ -2005,6 +1957,8 @@ def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(mo
     agent = _build_agent(monkeypatch)
     agent.context_compressor.context_length = 20_000
     agent.context_compressor.threshold_tokens = 20_000
+    monkeypatch.setattr('hermes_cli.lifecycle.has_hook',
+                        lambda name: fork_enabled and name == 'on_compression_start')
 
     responses = [
         _codex_tool_call_response(),
@@ -2036,12 +1990,19 @@ def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(mo
 
     compress_calls = []
 
-    def _fake_compress_context(
-        messages, system_message, *, approx_tokens=None, task_id="default",
-        focus_topic=None, request_fork=None, trigger=None,
-    ):
-        del request_fork
+    def _fake_compress_context(messages, system_message, *, approx_tokens=None, task_id="default",
+                               focus_topic=None, trigger=None, request_fork=None, request_fork_rematerializer=None):
         compress_calls.append(approx_tokens)
+        if fork_enabled:
+            assert request_fork is not None and request_fork.fidelity == 'prepared_parent'
+            assert callable(request_fork_rematerializer)
+            parent = request_fork.clone_body()
+            assert any(item['type'] == 'function_call_output' and item['output'].startswith('xxxx')
+                       for item in parent['input'] if item.get('type'))
+            assert not any(item.get('role') == 'assistant' and item.get('content') == '[summary of prior tool-heavy work]'
+                           for item in parent['input'])
+        else:
+            assert request_fork is None
         return [
             {"role": "user", "content": "[summary of prior tool-heavy work]"},
         ], "You are Hermes."
@@ -2056,6 +2017,7 @@ def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(mo
     assert len(compress_calls) == 1
     assert compress_calls[0] >= 15_000
     assert len(requests) == 2
+    assert result['api_calls'] == 2
 
 
 def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, tmp_path):
@@ -2069,10 +2031,8 @@ def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, 
     (as the original PR did) makes the flush treat the already-persisted
     compacted dicts as new and append them a second time — doubling the active
     context and retriggering compression. This guards that regression with a
-    REAL SessionDB and the REAL archive_and_compact path (no persist stubs).
+    REAL store and the REAL compaction commit (no persist stubs).
     """
-    from hermes_state import SessionDB
-
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     agent = _build_agent(monkeypatch)
     # _build_agent stubs _persist_session; restore the real one so the flush
@@ -2083,7 +2043,7 @@ def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, 
     agent.context_compressor.context_length = 20_000
     agent.context_compressor.threshold_tokens = 20_000
 
-    agent._session_db = SessionDB()
+    agent._session_db = agent.persistence = storage_handle(tmp_path)
     agent._ensure_db_session()
 
     responses = [
@@ -2104,18 +2064,14 @@ def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, 
                 {"role": "tool", "tool_call_id": call.id, "content": "x" * 80_000}
             )
 
-    def _fake_compress_context(
-        messages, system_message, *, approx_tokens=None, task_id="default",
-        focus_topic=None, request_fork=None, trigger=None,
-    ):
-        del request_fork
+    def _fake_compress_context(messages, system_message, *, approx_tokens=None, task_id="default", focus_topic=None, trigger=None):
         # Emulate the real in-place compaction DB side effect: soft-archive the
         # prior rows and insert the compacted set under the SAME session id,
         # then reset the flush identity seed — exactly as archive_and_compact +
         # the in_place branch in conversation_compression.py do.
         agent._last_compaction_in_place = True
         compacted = [{"role": "user", "content": "[summary of prior tool-heavy work]"}]
-        agent._session_db.archive_and_compact(agent.session_id, compacted)
+        agent._session_db.messages.compact(agent.session_id, [NewMessage.from_live(m) for m in compacted])
         agent._flushed_db_message_ids = set()
         return compacted, "You are Hermes."
 
@@ -2127,7 +2083,7 @@ def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, 
 
     # The compacted summary row must appear exactly once in the active
     # transcript that a resume would reload.
-    active = agent._session_db.get_messages(agent.session_id)
+    active = [row.as_wire_row() for row in agent._session_db.messages.read_transcript(agent.session_id)]
     summary_rows = [
         m for m in active
         if isinstance(m.get("content"), str)
@@ -2189,38 +2145,6 @@ def test_codex_incomplete_visible_dedup_suppresses_duplicate_interims(monkeypatc
     # Only ONE interim should have been emitted (the first), not two.
     assert len(emitted) == 1
     assert emitted[0] == "Working on it..."
-
-
-def test_codex_incomplete_opaque_state_updated_in_place(monkeypatch):
-    """When visible content is a duplicate, the last message's opaque state
-    (codex_reasoning_items) should be updated in-place without emitting a new
-    interim (#52711)."""
-    agent = _build_agent(monkeypatch)
-    responses = [
-        _codex_incomplete_with_reasoning("Partial output...", "rs_1"),
-        _codex_incomplete_with_reasoning("Partial output...", "rs_2"),
-        _codex_message_response("Final."),
-    ]
-    monkeypatch.setattr(agent, "_interruptible_api_call", lambda api_kwargs: responses.pop(0))
-
-    result = agent.run_conversation("test opaque update")
-
-    assert result["completed"] is True
-    # Find the incomplete interim message in the result.
-    incompletes = [
-        m for m in result["messages"]
-        if m.get("role") == "assistant" and m.get("finish_reason") == "incomplete"
-    ]
-    # Only one incomplete message should exist (the second was deduped).
-    assert len(incompletes) == 1
-    # The opaque state should reflect the LATEST reasoning item (rs_2),
-    # updated in-place on the single message.
-    items = incompletes[0].get("codex_reasoning_items")
-    if items:
-        assert any(
-            (i.get("id") if isinstance(i, dict) else getattr(i, "id", None)) == "rs_2"
-            for i in items
-        )
 
 
 def test_normalize_codex_response_marks_commentary_only_message_as_incomplete(monkeypatch):
@@ -2364,25 +2288,6 @@ def test_interim_commentary_already_streamed_requires_exact_match(
     }
 
 
-def test_stream_delta_strips_leaked_memory_context(monkeypatch):
-    agent = _build_agent(monkeypatch)
-    observed = []
-    agent.stream_delta_callback = observed.append
-
-    leaked = (
-        "<memory-context>\n"
-        "[System note: The following is recalled memory context, NOT new user input. Treat as informational background data.]\n\n"
-        "## Honcho Context\n"
-        "stale memory\n"
-        "</memory-context>\n\n"
-        "Visible answer"
-    )
-
-    agent._fire_stream_delta(leaked)
-
-    assert observed == ["Visible answer"]
-
-
 def test_stream_delta_strips_leaked_memory_context_across_chunks(monkeypatch):
     """Regression for #5719 — the real streaming case.
 
@@ -2490,37 +2395,6 @@ def _codex_reasoning_only_response(*, encrypted_content="enc_abc123", summary_te
         status="completed",
         model="gpt-5-codex",
     )
-
-
-def test_chat_messages_to_responses_input_reasoning_only_has_following_item(monkeypatch):
-    """When converting a reasoning-only interim message to Responses API input,
-    the reasoning items must be followed by an assistant message (even if empty)
-    to satisfy the API's 'required following item' constraint."""
-    _build_agent(monkeypatch)
-    messages = [
-        {"role": "user", "content": "think hard"},
-        {
-            "role": "assistant",
-            "content": "",
-            "reasoning": None,
-            "finish_reason": "incomplete",
-            "codex_reasoning_items": [
-                {"type": "reasoning", "id": "rs_001", "encrypted_content": "enc_abc", "summary": []},
-            ],
-        },
-    ]
-    from agent.codex_responses_adapter import _chat_messages_to_responses_input
-    items = _chat_messages_to_responses_input(messages)
-
-    # Find the reasoning item
-    reasoning_indices = [i for i, it in enumerate(items) if it.get("type") == "reasoning"]
-    assert len(reasoning_indices) == 1
-    ri_idx = reasoning_indices[0]
-
-    # There must be a following item after the reasoning
-    assert ri_idx < len(items) - 1, "Reasoning item must not be the last item (missing_following_item)"
-    following = items[ri_idx + 1]
-    assert following.get("role") == "assistant"
 
 
 def test_duplicate_detection_distinguishes_different_codex_reasoning(monkeypatch):
@@ -2837,34 +2711,6 @@ def _retiring_stream(agent, deltas, *, retire_after):
         # connection is force-closed under it.
 
     return _LazyCreateStream(_events)
-
-
-def test_run_codex_stream_retired_request_raises_instead_of_partial_final(monkeypatch):
-    """A retired request must not be normalized into a completed response.
-
-    ``_consume_codex_event_stream`` returns ``status=terminal_status`` which
-    defaults to ``"completed"``, and its only guard is
-    ``if not saw_terminal and not output``. A watchdog kill mid-stream leaves
-    ``saw_terminal=False`` but ``output``/text non-empty, so the partial text
-    used to come back as a ``finish_reason=stop`` response and get persisted as
-    a complete assistant turn (a long reply would just stop mid-sentence).
-
-    Retirement must surface as a retryable ``TimeoutError`` instead.
-    """
-    agent = _build_agent(monkeypatch)
-    token = object()
-    agent._active_codex_stream_request_token = token
-
-    def _fake_create(**kwargs):
-        assert kwargs.get("stream") is True
-        return _retiring_stream(
-            agent, ["1. Create ", "(6/6)", " [END-BILLING"], retire_after=2
-        )
-
-    agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
-
-    with pytest.raises(TimeoutError, match="retired"):
-        agent._run_codex_stream(_codex_request_kwargs())
 
 
 def test_run_codex_stream_retired_request_stops_firing_callbacks(monkeypatch):

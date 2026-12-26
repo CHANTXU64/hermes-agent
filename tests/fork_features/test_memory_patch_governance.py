@@ -62,7 +62,59 @@ def test_partial_edit_requires_same_evidence_as_legacy_replace(store):
     assert result['success'] is False and 'reason' in result['error']
 
 
-def test_schema_keeps_legacy_actions_and_adds_partial_edits():
-    props=memory_module.MEMORY_SCHEMA['parameters']['properties']
-    assert {'add','replace','patch','remove','history'} <= set(props['action']['enum'])
-    assert {'add','replace','patch','remove'} <= set(props['operations']['items']['properties']['action']['enum'])
+def test_schema_uses_only_partial_edits_for_public_changes():
+    from tools.memory_tool import MEMORY_SCHEMA
+
+    props = MEMORY_SCHEMA["parameters"]["properties"]
+    assert props["action"]["enum"] == ["history"]
+    assert props["operations"]["items"]["properties"]["action"]["enum"] == ["add", "patch", "remove"]
+
+
+@pytest.mark.parametrize("action, missing", [
+    ("add", "reason"), ("patch", "evidence"), ("replace", "reason"),
+    ("remove", "deletion_type"), ("remove", "loss_note"),
+])
+def test_incomplete_legacy_proposal_stays_pending_after_approval(store, tmp_path, action, missing):
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    before = (tmp_path / "MEMORY.md").read_bytes()
+    payload = dict(
+        target="memory", action=action, content="Updated fact", old_text="Alpha",
+        matched_entry=store.memory_entries[0], reason="Durable correction", evidence="Owner statement",
+        deletion_type="forced_capacity", loss_note="This can lose a distinct preference",
+    )
+    del payload[missing]
+    record = wa.stage_write(wa.MEMORY, payload, summary="legacy fixture", origin="background_review")
+    result = handle_pending_subcommand(wa.MEMORY, ["approve", record["id"]], memory_store=store)
+    assert "Approved 0" in result and missing in result and "recreate" in result
+    assert wa.get_pending(wa.MEMORY, record["id"]) == record
+    assert (tmp_path / "MEMORY.md").read_bytes() == before
+    assert not (tmp_path / "MEMORY_CHANGELOG.jsonl").exists()
+
+
+def test_multi_op_batch_audit_tracks_canonical_disk_text(store, tmp_path):
+    meta = {"reason": "New verified fixture facts", "evidence": "Fixture source"}
+    result = json.loads(memory_tool(store=store, operations=[
+        {**meta, "action": "add", "content": "Line one\r\nLine two"},
+        {**meta, "action": "add", "content": "Independent note"},
+    ]))
+    assert result["success"], result
+    history = json.loads(memory_tool(store=store, action="history", old_text="Line one"))
+    assert [record["after"] for record in history["history"]] == ["Line one\nLine two"]
+
+
+def test_audit_failure_restores_original_file_bytes(store, tmp_path, monkeypatch):
+    from fork_features.memory_audit import MemoryAuditSink
+
+    path = tmp_path / "MEMORY.md"
+    before = b"\xef\xbb\xbfAlpha uses Python.\r\nSecond line.\r\n"
+    path.write_bytes(before)
+
+    def fail(*args):
+        raise OSError("simulated audit write failure")
+
+    monkeypatch.setattr(MemoryAuditSink, "append", fail)
+    result = json.loads(memory_tool(store=store, **operation()))
+    assert not result["success"] and "rolled back" in result["error"]
+    assert path.read_bytes() == before

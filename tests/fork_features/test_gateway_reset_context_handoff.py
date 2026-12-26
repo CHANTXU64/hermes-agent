@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 from gateway.config import Platform
+from gateway.run import GatewayRunner
 from gateway.run_turn import GatewayTurnMixin
 from gateway.session import SessionSource
 
@@ -24,8 +25,8 @@ async def test_auto_reset_restores_context_before_releasing_fresh_session(monkey
     old = SimpleNamespace(session_id="physical-old")
     fresh = SimpleNamespace(session_id="physical-new")
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat")
-    host = cast(Any, GatewayTurnMixin())
-    host.async_session_store = object()
+    host = cast(Any, object.__new__(GatewayRunner))
+    host.session_store = object()
     deferred_resets = []
 
     def defer(entry, route, reset_source):
@@ -38,6 +39,7 @@ async def test_auto_reset_restores_context_before_releasing_fresh_session(monkey
     host._overflow_queue = lambda *args: []
     host._clear_conversation_scope = lambda *args, **kw: events.append("clear")
     host._sync_telegram_topic_binding = lambda *args, **kw: events.append("binding")
+    host._take_steer_before_eviction = lambda *args: None
 
     async def reset(*args):
         events.append("reset")

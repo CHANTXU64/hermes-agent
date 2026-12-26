@@ -27,10 +27,12 @@ class MemoryAuditSink:
         memory_dir: Path,
         *,
         read_entries: Optional[Callable[[Path], List[str]]] = None,
+        read_entries_checked: Optional[Callable[[Path], tuple[list[str], bool]]] = None,
         atomic_writer: Callable[..., None] = atomic_write_text,
     ) -> None:
         self.memory_dir = memory_dir
         self._read_entries = read_entries
+        self._read_entries_checked = read_entries_checked
         self._atomic_writer = atomic_writer
 
     @property
@@ -49,12 +51,19 @@ class MemoryAuditSink:
 
     def baseline_records(self) -> List[Dict[str, Any]]:
         """Create an honest structured baseline for pre-governance entries."""
-        if self._read_entries is None:
+        if self._read_entries is None and self._read_entries_checked is None:
             raise RuntimeError("Memory audit baseline requires a Store reader.")
         created = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         records: List[Dict[str, Any]] = []
         for target, filename in (("memory", "MEMORY.md"), ("user", "USER.md")):
-            entries = self._read_entries(self.memory_dir / filename)
+            path = self.memory_dir / filename
+            if self._read_entries_checked is not None:
+                entries, ok = self._read_entries_checked(path)
+                if not ok:
+                    raise OSError(f"Cannot safely read {filename} for the memory audit baseline.")
+            else:
+                assert self._read_entries is not None
+                entries = self._read_entries(path)
             for index, entry in enumerate(entries, 1):
                 records.append(
                     {
@@ -209,7 +218,7 @@ class MemoryAuditSink:
         record: Dict[str, Any],
     ) -> tuple[Dict[str, Any], bool]:
         """Threat-scan and field-bound one history record before returning it."""
-        from tools.threat_patterns import scan_for_threats
+        from approval.threat_patterns import scan_for_threats
 
         findings = scan_for_threats(
             json.dumps(record, ensure_ascii=False),

@@ -19,6 +19,18 @@ PACKAGE = Path(__file__).resolve().parents[2] / "plugins" / ID
 
 
 @pytest.fixture
+def weixin_platform(monkeypatch):
+    """Weixin is now a catalog adapter; isolate the registry and enum caches."""
+    from gateway.platform_registry import platform_registry
+
+    registered = platform_registry.is_registered
+    monkeypatch.setattr(platform_registry, "is_registered", lambda name: name == "weixin" or registered(name))
+    monkeypatch.setattr(Platform, "_value2member_map_", Platform._value2member_map_.copy())
+    monkeypatch.setattr(Platform, "_member_map_", Platform._member_map_.copy())
+    return Platform("weixin")
+
+
+@pytest.fixture
 def loaded(tmp_path, monkeypatch):
     home = tmp_path / "profile"
     home.mkdir()

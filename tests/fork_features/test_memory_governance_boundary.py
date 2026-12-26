@@ -78,6 +78,9 @@ def test_mutation_uses_public_store_transaction_after_audit_initialization() -> 
         def adopt(self, entries):
             events.append(("adopt", entries))
 
+        def confirm_audit(self):
+            events.append("confirmed")
+
     class Store:
         @contextmanager
         def transaction(self, target, coordinator_path):
@@ -132,7 +135,7 @@ def test_mutation_uses_public_store_transaction_after_audit_initialization() -> 
     append_event = events[4]
     assert isinstance(append_event, tuple)
     assert append_event[0:2] == ("append", "memory")
-    assert events[-1] == "unlock"
+    assert events[-2:] == ["confirmed", "unlock"]
 
 
 def test_real_store_transaction_holds_coordinator_then_target_lock(
@@ -214,11 +217,10 @@ def test_high_churn_hosts_consume_fork_memory_policy_seams() -> None:
         isinstance(node, ast.ImportFrom)
         and node.module == "fork_features.memory_governance"
         and any(
-            alias.name == "MAIN_AGENT_MEMORY_GUIDANCE"
-            and alias.asname == "MEMORY_GUIDANCE"
+            alias.name == "MEMORY_AUDIT_GUIDANCE"
             for alias in node.names
         )
-        for node in prompt_tree.body
+        for node in ast.walk(prompt_tree)
     )
 
     background_source = (repo / "agent/background_review.py").read_text(

@@ -20,13 +20,13 @@ from gateway.session import AsyncSessionStore, SessionStore, SessionSource
 from hermes_cli.plugins import get_plugin_manager, parse_manifest_file, _reset_plugin_managers_for_tests
 from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
 from fork_features.hindsight_retain import retain_integrity
+from tests.fork.test_retain_command_plugin import weixin_platform as weixin_platform
 
 PLUGIN = Path(__file__).resolve().parents[2] / "plugins/hindsight-retain-command"
 
 
 @pytest.fixture
 def routing(tmp_path, monkeypatch):
-    import hermes_state
     root = tmp_path / "hermes"
     homes = {"default": root, "work": root / "profiles/work", "review": root / "profiles/review"}
     for home in homes.values():
@@ -39,13 +39,14 @@ def routing(tmp_path, monkeypatch):
         (home / "hindsight/config.json").write_text(json.dumps({"bank_id": "test-" + home.name}))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("HERMES_SESSION_ID", "foreign-process-session")
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     token = set_hermes_home_override(root)
     _reset_plugin_managers_for_tests()
     config = GatewayConfig(multiplex_profiles=True)
     store = SessionStore(root / "sessions", config)
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config, runner.session_store = config, store
+    # Served secondary profiles must have their own cached access policy.
+    runner._profile_configs = {name: GatewayConfig() for name in homes if name != "default"}
     runner.adapters = {}
     runner._draining = False
     runner._hm_quick_commands = lambda: {}
@@ -71,9 +72,7 @@ def routing(tmp_path, monkeypatch):
         pool.shutdown(wait=True)
         _reset_plugin_managers_for_tests()
         reset_hermes_home_override(token)
-        for db in store._db_handles.values():
-            if db is not None:
-                db.close()
+        store.close_all_db_handles()
 
 
 def source(profile="default", **kwargs):
@@ -110,6 +109,16 @@ async def test_shared_chat_id_profiles_use_their_own_durable_session(routing):
     assert len(launches) == len(homes)
     for home, argv in launches:
         assert argv[argv.index("--hindsight-config") + 1] == str(Path(home) / "hindsight/config.json")
+
+
+@pytest.mark.asyncio
+async def test_unloaded_profile_policy_cannot_dispatch_retain(routing):
+    runner, store, homes, launches = routing
+    with _profile_runtime_scope(homes["work"], {}):
+        store.get_or_create_session(source("work"))
+    del runner._profile_configs["work"]
+    assert "⛔" in await dispatch(runner, source("work"), homes["work"])
+    assert not launches and not rows(homes["work"])
 
 
 @pytest.mark.asyncio
@@ -159,9 +168,9 @@ async def test_official_async_lookup_keeps_profile_namespace(routing, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_concurrent_channels_and_topics_keep_distinct_current_sessions(routing):
+async def test_concurrent_channels_and_topics_keep_distinct_current_sessions(routing, weixin_platform):
     runner, store, homes, launches = routing
-    sources = [source(platform=Platform.WEIXIN, chat_id="wx-user"),
+    sources = [source(platform=weixin_platform, chat_id="wx-user"),
                source(platform=Platform.DISCORD, chat_id="discord", chat_type="thread", thread_id="a"),
                source(platform=Platform.DISCORD, chat_id="discord", chat_type="thread", thread_id="b"),
                source(), source(thread_id="17")]

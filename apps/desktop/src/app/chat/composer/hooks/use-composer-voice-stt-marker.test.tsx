@@ -35,7 +35,7 @@ vi.mock('../scope', () => ({
 }))
 vi.mock('./use-voice-conversation', () => ({ useVoiceConversation: mocks.useVoiceConversation }))
 vi.mock('./use-voice-recorder', () => ({
-  useVoiceRecorder: () => ({ dictate: vi.fn(), voiceActivityState: null, voiceStatus: 'idle' })
+  useVoiceRecorder: () => ({ dictate: vi.fn(), hasDictation: () => false, voiceActivityState: null, voiceStatus: 'idle' })
 }))
 vi.mock('./use-auto-speak-replies', () => ({ useAutoSpeakReplies: vi.fn() }))
 vi.mock('@/lib/haptics', () => ({ triggerHaptic: vi.fn() }))

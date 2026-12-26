@@ -3,9 +3,8 @@
 A relay such as Sub2API answers 503 "Service temporarily unavailable" when every
 account behind a model is cooling down after an upstream 429. After the bounded
 same-provider transient retries are spent, the auxiliary ladder must hand the
-request to ``auxiliary.<task>.fallback_chain`` instead of raising. Only the
-capacity statuses 503 and 529 qualify; 500/502/504 keep the existing behavior
-(retry, then raise) by the user's explicit decision.
+request to ``auxiliary.<task>.fallback_chain`` instead of raising. The official policy
+also admits server failures (500/502/504) after those retries.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -109,16 +108,15 @@ def test_capacity_5xx_falls_back_after_same_provider_retries(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("status", [500, 502, 504])
-def test_other_5xx_keep_raising_without_fallback(tmp_path, monkeypatch, relay, status):
+def test_other_5xx_follow_official_fallback_policy(tmp_path, monkeypatch, relay, status):
     url, state = relay
     state.update(status=status, message="upstream failure")
     _write_config(tmp_path, monkeypatch, url)
 
-    with pytest.raises(Exception) as excinfo:
-        _call()
+    response = _call()
 
-    assert str(status) in str(excinfo.value)
-    assert FALLBACK_MODEL not in state["seen"]
+    assert response.choices[0].message.content == "fallback answered"
+    assert state["seen"] == [PRIMARY_MODEL] * 3 + [FALLBACK_MODEL]
 
 
 def test_capacity_5xx_without_task_chain_does_not_invent_a_route(tmp_path, monkeypatch, relay):

@@ -17,7 +17,7 @@ def test_empty_audio_transcript_keeps_clarify_pending():
     resolver = Mock(return_value=True)
 
     disposition = resolve_pending_clarify_reply(
-        session_key="telegram:1",
+        clarify_id="question-1",
         response_text="",
         response_context="[User sent audio: /cache/voice.ogg]",
         has_audio=True,
@@ -32,7 +32,7 @@ def test_slash_command_with_attachment_bypasses_clarify():
     resolver = Mock(return_value=True)
 
     disposition = resolve_pending_clarify_reply(
-        session_key="telegram:1",
+        clarify_id="question-1",
         response_text="/stop",
         response_context="[User sent a file: /cache/doc.pdf]",
         has_audio=False,
@@ -47,7 +47,7 @@ def test_empty_non_media_message_passes_through():
     resolver = Mock(return_value=True)
 
     disposition = resolve_pending_clarify_reply(
-        session_key="telegram:1",
+        clarify_id="question-1",
         response_text="",
         response_context="",
         has_audio=False,
@@ -63,7 +63,7 @@ def test_text_and_media_are_resolved_as_separate_arguments():
     context = "[User sent a file: /root/.hermes/cache/documents/scope.pdf]"
 
     disposition = resolve_pending_clarify_reply(
-        session_key="telegram:1",
+        clarify_id="question-1",
         response_text="2",
         response_context=context,
         has_audio=False,
@@ -72,7 +72,7 @@ def test_text_and_media_are_resolved_as_separate_arguments():
 
     assert disposition is ClarifyReplyDisposition.RESOLVED
     resolver.assert_called_once_with(
-        "telegram:1",
+        "question-1",
         "2",
         response_context=context,
     )
@@ -82,7 +82,7 @@ def test_rejected_choice_reply_continues_as_normal_turn():
     resolver = Mock(return_value=False)
 
     disposition = resolve_pending_clarify_reply(
-        session_key="telegram:1",
+        clarify_id="question-1",
         response_text="unrelated prose",
         response_context="",
         has_audio=False,
@@ -122,7 +122,7 @@ async def test_gateway_and_clarify_normalizer_use_fork_policy_seams():
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.session import SessionSource
     from gateway.run_inbound import GatewayInboundMixin
-    from tools import clarify_gateway
+    from approval import clarify_gateway
     from tools.clarify_tool import ClarifyResponsePayload
 
     class Adapter:
@@ -139,7 +139,7 @@ async def test_gateway_and_clarify_normalizer_use_fork_policy_seams():
     host = GatewayInboundMixin()
     host._pending_event_audio_paths = lambda event: []
     host._prepare_clarify_reply_text = AsyncMock(return_value="2")
-    host._inbound_attachment_display_name = lambda path: ("scope.pdf", "/root/.hermes/cache/documents/scope.pdf")
+    host._inbound_attachment_display_name = lambda path, original_name="": ("scope.pdf", "/root/.hermes/cache/documents/scope.pdf")
     setattr(host, "_delivery_adapter_for", lambda source: adapter)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="attachment-test", user_id="user")
     event = MessageEvent(text="2", message_type=MessageType.TEXT, source=source, media_urls=["/host/cache/documents/scope.pdf"])

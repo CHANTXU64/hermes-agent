@@ -57,6 +57,9 @@ def test_gateway_dispatcher_stuck_warning_names_guard_reason(monkeypatch, caplog
         def __init__(self, *a, **k):
             pass
 
+        def refresh_caps(self, load_config):
+            load_config()
+
         def tick_once(self):
             return [("board", held)]
 

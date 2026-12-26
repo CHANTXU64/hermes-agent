@@ -10,8 +10,17 @@ pending.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class ClarifyResponsePayload:
+    """A canonical gateway reply with separately delivered attachment context."""
+
+    user_response: str
+    response_context: str
 
 
 class ClarifyReplyDisposition(Enum):
@@ -23,15 +32,13 @@ class ClarifyReplyDisposition(Enum):
 
 
 def attach_clarify_response_context(
-    user_response: Any,
-    response_context: Any,
-) -> Any:
+    user_response: str,
+    response_context: str | None,
+) -> str | ClarifyResponsePayload:
     """Wrap a canonical response only when separate attachment context exists."""
     normalized_context = str(response_context or "").strip()
     if not normalized_context:
         return user_response
-
-    from tools.clarify_tool import ClarifyResponsePayload
 
     return ClarifyResponsePayload(
         user_response=user_response,
@@ -41,7 +48,7 @@ def attach_clarify_response_context(
 
 def resolve_pending_clarify_reply(
     *,
-    session_key: str,
+    clarify_id: str,
     response_text: Any,
     response_context: Any,
     has_audio: bool,
@@ -64,7 +71,7 @@ def resolve_pending_clarify_reply(
         return ClarifyReplyDisposition.PASS_THROUGH
 
     resolved = resolve_text_response(
-        session_key,
+        clarify_id,
         text,
         response_context=context,
     )

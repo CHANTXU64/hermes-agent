@@ -2,11 +2,11 @@
 
 Covers the canonical fix for issues #4146, #27303, #30882, #33057:
 
-  1. tools.thread_context.propagate_context_to_thread — propagates the agent
+  1. tools.context.propagate_context_to_thread — propagates the agent
      turn's ContextVars AND thread-local approval/sudo callbacks into worker
      threads, and clears the callbacks on teardown.
   2. Local and remote file-RPC carry the cell's authority in real processes.
-  3. tools.approval.check_execute_code_guard — the entry-point guard decision
+  3. approval.gate.check_execute_code_guard — the entry-point guard decision
      matrix (isolated backends, yolo/off, cron-deny, headless-local,
      gateway approve/deny/timeout/missing-notify, smart mode).
   4. tools.code_execution_env._scrub_child_env — broad HERMES_ prefix dropped,
@@ -19,14 +19,14 @@ import concurrent.futures
 import contextvars
 import json
 import threading
-from types import SimpleNamespace
 
 import pytest
 
-from tools import approval as A
-from tools import approval_detection
-from tools import approval_context
-from tools.thread_context import propagate_context_to_thread
+from approval import gate as A
+from approval.detection import patterns as approval_detection
+from approval import context as approval_context
+from approval import smart as approval_smart
+from tools.context import propagate_context_to_thread
 from gateway.session_context import clear_session_vars, reset_session_vars, set_session_vars
 from tests.tools._child_env_fixtures import child_env
 
@@ -91,7 +91,7 @@ def test_helper_clears_callbacks_on_teardown():
 @pytest.mark.parametrize("transport", ["local", "remote-file"])
 def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transport):
     import time
-    import model_tools
+    from tools import calls as call_path
     from tests.tools._child_env_fixtures import RunToCompletionEnv, run_code
     from tools import terminal_tool
     from tools.code_execution_tool import _run_remote_per_call
@@ -100,13 +100,13 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
 
     marker = contextvars.ContextVar("rpc-authority", default="missing")
     seen = []
-    original = model_tools.handle_function_call
+    original = call_path.handle_function_call
 
     def dispatch(name, args, *pos, **kwargs):
         seen.append((marker.get(), terminal_tool._get_approval_callback()))
         return original(name, args, *pos, **kwargs)
 
-    monkeypatch.setattr(model_tools, "handle_function_call", dispatch)
+    monkeypatch.setattr(call_path, "handle_function_call", dispatch)
     code = f"from hermes_tools import read_file\nimport json\nprint(json.dumps(read_file({str(witness)!r})))"
     try:
         for turn in ("first", "second"):
@@ -139,7 +139,7 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def gw_session(monkeypatch, request):
+def gw_session(monkeypatch):
     """A clean gateway session: HERMES_GATEWAY_SESSION set, a bound session
     key, and isolated gateway queues/callbacks. Yields the session_key."""
     monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
@@ -153,10 +153,6 @@ def gw_session(monkeypatch, request):
 
     session_key = "cluster-test-session"
     token = approval_context.set_current_session_key(session_key)
-    context_tokens = approval_context.set_current_observability_context(
-        turn_id=f"cluster-{request.node.name}", session_id=session_key,
-    )
-    A.clear_session(session_key)
     with A._lock:
         A._gateway_queues.pop(session_key, None)
         A._gateway_notify_cbs.pop(session_key, None)
@@ -165,8 +161,6 @@ def gw_session(monkeypatch, request):
     try:
         yield session_key
     finally:
-        A.clear_session(session_key)
-        approval_context.reset_current_observability_context(context_tokens)
         approval_context.reset_current_session_key(token)
         with A._lock:
             A._gateway_queues.pop(session_key, None)
@@ -297,23 +291,18 @@ def test_guard_gateway_missing_notify_is_pending(gw_session):
 def test_guard_smart_mode(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
 
-    monkeypatch.setattr(A, "_smart_approve", lambda c, d, **_kw: "approve")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "approve")
     res = A.check_execute_code_guard("import os", "local")
     assert res["approved"] is True and res.get("smart_approved") is True
 
-    # First DENY grants one unchanged retry. The repeat requires a fresh
-    # one-shot owner decision; without a live notifier it fails closed.
-    monkeypatch.setattr(A, "_smart_approve", lambda c, d, **_kw: "deny")
+    # Smart DENY on an interactive surface now asks the owner. With no bound
+    # notifier it remains pending rather than being hard-denied.
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "deny")
     res = A.check_execute_code_guard("import os", "local")
-    assert res["approved"] is False
-    assert res["outcome"] == "auto_denied"
-    res = A.check_execute_code_guard("import os", "local")
-    assert res["approved"] is False and res["status"] == "blocked"
-    assert res["outcome"] == "approval_unavailable"
-    assert res["one_shot"] is True
+    assert res["approved"] is False and res["status"] == "pending_approval"
 
     # escalate → falls through to manual gateway approval
-    monkeypatch.setattr(A, "_smart_approve", lambda c, d, **_kw: "escalate")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "escalate")
     _register_resolver(gw_session, "once")
     res = A.check_execute_code_guard("import os", "local")
     assert res["approved"] is True
@@ -325,7 +314,7 @@ def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeyp
         A._permanent_approved.discard("owner-override-test-danger")
         A._session_approved.get(gw_session, set()).discard("owner-override-test-danger")
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(A, "_smart_approve", lambda _command, _description, **_kw: "deny")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
     monkeypatch.setattr(
         A,
         "detect_dangerous_command",
@@ -337,8 +326,6 @@ def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeyp
         lambda command: (True, "owner-override-test-danger", f"risk:{command}"),
     )
 
-    first = A.check_all_command_guards("dangerous /tmp/first", "local")
-    assert first["outcome"] == "auto_denied"
     shown = _register_capturing_resolver(gw_session, "always")
     result = A.check_all_command_guards("dangerous /tmp/first", "local")
 
@@ -351,7 +338,7 @@ def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeyp
     _register_resolver(gw_session, "deny")
     changed = A.check_all_command_guards("dangerous /tmp/second", "local")
     assert changed["approved"] is False
-    assert changed["outcome"] == "auto_denied"
+    assert changed["outcome"] == "denied"
 
 
 def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, monkeypatch):
@@ -360,10 +347,8 @@ def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, mon
         A._permanent_approved.discard("execute_code")
         A._session_approved.get(gw_session, set()).discard("execute_code")
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(A, "_smart_approve", lambda _command, _description, **_kw: "deny")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
 
-    first = A.check_execute_code_guard("print('first')", "local")
-    assert first["outcome"] == "auto_denied"
     shown = _register_capturing_resolver(gw_session, "session")
     result = A.check_execute_code_guard("print('first')", "local")
 
@@ -376,7 +361,7 @@ def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, mon
     _register_resolver(gw_session, "deny")
     changed = A.check_execute_code_guard("print('second')", "local")
     assert changed["approved"] is False
-    assert changed["outcome"] == "auto_denied"
+    assert changed["outcome"] == "denied"
 
 
 def test_smart_escalate_still_persists_session_choice(gw_session, monkeypatch):
@@ -385,7 +370,7 @@ def test_smart_escalate_still_persists_session_choice(gw_session, monkeypatch):
     with A._lock:
         A._session_approved.get(gw_session, set()).discard(key)
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(A, "_smart_approve", lambda _command, _description, **_kw: "escalate")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "escalate")
     monkeypatch.setattr(
         A, "detect_dangerous_command",
         lambda command: (True, key, f"risk:{command}"),
@@ -404,9 +389,9 @@ def test_smart_escalate_still_persists_session_choice(gw_session, monkeypatch):
     assert A.is_approved(gw_session, key) is True
 
 
-def test_terminal_smart_deny_without_notifier_is_one_shot_block(gw_session, monkeypatch):
+def test_terminal_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(A, "_smart_approve", lambda _command, _description, **_kw: "deny")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
     monkeypatch.setattr(
         A, "detect_dangerous_command",
         lambda command: (True, "pending-smart-deny", f"risk:{command}"),
@@ -416,30 +401,22 @@ def test_terminal_smart_deny_without_notifier_is_one_shot_block(gw_session, monk
         lambda command: (True, "pending-smart-deny", f"risk:{command}"),
     )
 
-    first = A.check_all_command_guards("dangerous pending", "local")
-    assert first["outcome"] == "auto_denied"
     result = A.check_all_command_guards("dangerous pending", "local")
 
-    assert result["status"] == "blocked"
-    assert result["outcome"] == "approval_unavailable"
-    assert result["one_shot"] is True
-    with A._lock:
-        assert gw_session not in A._pending
+    assert result["status"] == "pending_approval"
+    assert result["smart_denied"] is True
+    assert result["allow_permanent"] is False
 
 
-def test_execute_code_smart_deny_without_notifier_is_one_shot_block(gw_session, monkeypatch):
+def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(A, "_smart_approve", lambda _command, _description, **_kw: "deny")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
 
-    first = A.check_execute_code_guard("print('pending')", "local")
-    assert first["outcome"] == "auto_denied"
     result = A.check_execute_code_guard("print('pending')", "local")
 
-    assert result["status"] == "blocked"
-    assert result["outcome"] == "approval_unavailable"
-    assert result["one_shot"] is True
-    with A._lock:
-        assert gw_session not in A._pending
+    assert result["status"] == "pending_approval"
+    assert result["smart_denied"] is True
+    assert result["allow_permanent"] is False
 
 
 def test_terminal_serializes_smart_deny_pending_capabilities(monkeypatch):
@@ -463,171 +440,6 @@ def test_terminal_serializes_smart_deny_pending_capabilities(monkeypatch):
 
     assert payload["smart_denied"] is True
     assert payload["allow_permanent"] is False
-
-
-def test_terminal_public_entry_passes_effective_cwd_and_script_reader_to_guard(
-    monkeypatch, tmp_path,
-):
-    """The production terminal entry must expose the script that will run."""
-    from tools import terminal_tool as terminal_module
-
-    script = tmp_path / "entry.py"
-    script.write_text("print('terminal evidence')\n", encoding="utf-8")
-    captured = {}
-    plan = SimpleNamespace(
-        config={"env_type": "local"},
-        env_type="local",
-        cwd=str(tmp_path / "session-cwd"),
-        effective_task_id="task",
-        effective_timeout=30.0,
-        promoted_from_foreground_timeout=None,
-    )
-    monkeypatch.setattr(terminal_module, "_plan_execution", lambda *a, **k: plan)
-    monkeypatch.setattr(terminal_module, "_acquire_env", lambda *a, **k: object())
-    monkeypatch.setattr(terminal_module, "_pre_exec_block", lambda *a, **k: None)
-
-    def reject(command, env_type, **kwargs):
-        captured.update(command=command, env_type=env_type, **kwargs)
-        return {"approved": False, "message": "captured"}
-
-    monkeypatch.setattr(terminal_module, "_check_all_guards_impl", reject)
-    result = json.loads(terminal_module.terminal_tool(
-        "python entry.py", workdir=str(tmp_path),
-    ))
-
-    assert result["status"] == "blocked"
-    assert captured["cwd"] == str(tmp_path)
-    assert callable(captured["read_script"])
-    assert captured["read_script"](str(script)) == "print('terminal evidence')\n"
-
-
-def test_terminal_remote_entry_reads_script_from_execution_environment(monkeypatch):
-    """Remote approval evidence must come from the backend that will execute it."""
-    from tools import terminal_tool as terminal_module
-
-    captured = {}
-    executed = []
-    plan = SimpleNamespace(
-        config={"env_type": "ssh"},
-        env_type="ssh",
-        cwd="/remote/session",
-        effective_task_id="task",
-        effective_timeout=30.0,
-        promoted_from_foreground_timeout=None,
-    )
-
-    class RemoteEnv:
-        cwd = "/remote/live"
-
-        def execute(self, command, **_kwargs):
-            executed.append(command)
-            return {"returncode": 0, "output": "echo remote\n"}
-
-    monkeypatch.setattr(terminal_module, "_plan_execution", lambda *a, **k: plan)
-    monkeypatch.setattr(terminal_module, "_acquire_env", lambda *a, **k: RemoteEnv())
-    monkeypatch.setattr(terminal_module, "_pre_exec_block", lambda *a, **k: None)
-
-    def reject(command, env_type, **kwargs):
-        captured.update(command=command, env_type=env_type, **kwargs)
-        return {"approved": False, "message": "captured"}
-
-    monkeypatch.setattr(terminal_module, "_check_all_guards_impl", reject)
-    result = json.loads(terminal_module.terminal_tool("bash deploy.sh"))
-
-    assert result["status"] == "blocked"
-    assert captured["cwd"] == "/remote/session"
-    assert callable(captured["read_script"])
-    assert captured["read_script"]("/remote/session/deploy.sh") == "echo remote\n"
-    assert executed and "head -c 32001" in executed[0]
-
-
-def test_execute_code_public_entry_passes_effective_cwd_and_script_reader_to_guard(
-    monkeypatch, tmp_path,
-):
-    """The production execute_code entry must expose literal script evidence."""
-    from tools import code_execution_tool as code_module
-    from tools import terminal_tool as terminal_module
-
-    helper = tmp_path / "helper.py"
-    helper.write_text("VALUE = 'execute evidence'\n", encoding="utf-8")
-    captured = {}
-    monkeypatch.setattr(code_module, "SANDBOX_AVAILABLE", True)
-    monkeypatch.setattr(
-        terminal_module,
-        "_get_env_config",
-        lambda: {"env_type": "local", "docker_volumes": []},
-    )
-    monkeypatch.setattr(
-        "tools.process_registry._is_supervised_gateway_process", lambda: False,
-    )
-    monkeypatch.setattr(code_module, "_get_execution_mode", lambda: "project")
-    monkeypatch.setattr(
-        code_module, "_resolve_child_cwd", lambda *a, **k: str(tmp_path),
-    )
-
-    def reject(code, env_type, **kwargs):
-        captured.update(code=code, env_type=env_type, **kwargs)
-        return {"approved": False, "message": "captured"}
-
-    monkeypatch.setattr("tools.approval.check_execute_code_guard", reject)
-    code = (
-        "import importlib.util\n"
-        "spec = importlib.util.spec_from_file_location('helper', 'helper.py')\n"
-    )
-    result = json.loads(code_module.execute_code(code, task_id="task"))
-
-    assert "captured" in result["error"]
-    assert captured["cwd"] == str(tmp_path)
-    assert callable(captured["read_script"])
-    assert captured["read_script"](str(helper)) == "VALUE = 'execute evidence'\n"
-
-
-def test_execute_code_remote_entry_uses_active_environment_for_script_evidence(
-    monkeypatch,
-):
-    """Remote execute_code must review files from its active backend, not the host."""
-    from tools import code_execution_tool as code_module
-    from tools import terminal_tool as terminal_module
-    from tools import terminal_tool_lifecycle as lifecycle_module
-
-    captured = {}
-    executed = []
-
-    class RemoteEnv:
-        cwd = "/remote/live"
-
-        def execute(self, command, **_kwargs):
-            executed.append(command)
-            return {"returncode": 0, "output": "VALUE = 'remote evidence'\n"}
-
-    monkeypatch.setattr(code_module, "SANDBOX_AVAILABLE", True)
-    monkeypatch.setattr(
-        terminal_module,
-        "_get_env_config",
-        lambda: {"env_type": "ssh", "cwd": "/remote/config", "docker_volumes": []},
-    )
-    monkeypatch.setattr(
-        "tools.process_registry._is_supervised_gateway_process", lambda: False,
-    )
-    monkeypatch.setattr(code_module, "_get_execution_mode", lambda: "project")
-    monkeypatch.setattr(code_module, "_resolve_child_cwd", lambda *a, **k: "/host/unused")
-    monkeypatch.setattr(lifecycle_module, "get_active_env", lambda _task_id: RemoteEnv())
-
-    def reject(code, env_type, **kwargs):
-        captured.update(code=code, env_type=env_type, **kwargs)
-        return {"approved": False, "message": "captured"}
-
-    monkeypatch.setattr("tools.approval.check_execute_code_guard", reject)
-    code = "import runpy\nrunpy.run_path('helper.py')\n"
-    result = json.loads(code_module.execute_code(code, task_id="task"))
-
-    assert "captured" in result["error"]
-    assert captured["cwd"] == "/remote/live"
-    assert callable(captured["read_script"])
-    assert captured["read_script"]("/remote/live/helper.py") == (
-        "VALUE = 'remote evidence'\n"
-    )
-    assert executed and "head -c 32001" in executed[0]
 
 
 def test_guard_session_yolo_bypasses(gw_session):

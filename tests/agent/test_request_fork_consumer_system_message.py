@@ -1,6 +1,6 @@
 """Request-fork compression consumer must pass the turn's ORIGINAL ``system_message``.
 
-``_run_api_retry_loop`` consumes a deferred request-fork compression. It must hand
+``run_preflight_gate`` consumes a deferred request-fork compression. It must hand
 ``_compress_context`` the caller's raw ``system_message`` (the ephemeral prompt addition), never
 the fully assembled ``active_system_prompt``: the commit boundary rebuilds the prompt as
 ``stable + system_message + volatile``, so feeding the assembled prompt back in nests a complete
@@ -9,42 +9,53 @@ copy of the previous prompt inside the new one, one more layer per compression.
 import types
 import unittest
 
-import agent.conversation_loop as cl
+from unittest.mock import patch
+
 from agent.conversation_compression import _rebuild_system_prompt_at_boundary
+from agent.turn_preflight_gate import run_preflight_gate
 
 
-class _StopBeforeApiCall(BaseException):
-    """Ends the retry loop right after the request-fork consumer branch."""
-
-
-class _Verdict:
-    action = None
-    result = None
+class _StopAtCompression(BaseException):
+    """Stop after observing the arguments, before admission bookkeeping."""
 
 
 def _run_consumer_branch(*, system_message, active_system_prompt, compress):
-    """Drive the REAL consumer branch of ``_run_api_retry_loop`` up to the API call."""
-    def run_phase(fn, agent, state, **extra):
-        if fn is cl.perform_api_call:
-            raise _StopBeforeApiCall()
-        return _Verdict()
+    """Exercise the real deferred preflight path, including its request-fork switch."""
+    frozen = object()
+    messages = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next"}]
 
-    agent = types.SimpleNamespace(_compression_request_fork_pending=True, _compress_context=compress)
-    state = types.SimpleNamespace(
-        retry_count=0, max_retries=3, api_kwargs={}, messages=[{"role": "user", "content": "hi"}],
-        current_turn_user_idx=0, active_system_prompt=active_system_prompt, system_message=system_message,
-        request_pressure_tokens=1, effective_task_id="task",
+    def receive(messages, addition, **kwargs):
+        assert kwargs["request_fork"] is frozen
+        compress(messages, addition, **kwargs)
+        raise _StopAtCompression
+
+    agent = types.SimpleNamespace(
+        _compression_request_fork_pending=((None, None, "test-model", None), "pre_api", 150),
+        _compress_context=receive, compression_enabled=True, model="test-model",
+        context_compressor=types.SimpleNamespace(threshold_tokens=100, context_length=200,
+                                                should_compress=lambda pressure: False),
+        _emit_status=lambda *_: None,
     )
-    saved = (cl._run_phase, cl.freeze_request_for_compression, cl.build_adopt_rematerializer)
-    cl._run_phase = run_phase
-    cl.freeze_request_for_compression = lambda *a, **k: object()
-    cl.build_adopt_rematerializer = lambda *a, **k: (lambda messages: None)
-    try:
-        cl._run_api_retry_loop(agent, state)
-    except _StopBeforeApiCall:
-        pass
-    finally:
-        cl._run_phase, cl.freeze_request_for_compression, cl.build_adopt_rematerializer = saved
+    with (
+        patch("agent.turn_preflight.ensure_compression_feasibility_checked"),
+        patch("agent.turn_preflight._relief_before_summary", return_value=None),
+        patch("fork_features.request_fork.wire.prepared_fork_arguments", return_value={"request_fork": frozen}),
+    ):
+        try:
+            run_preflight_gate(
+                agent, request_pressure_tokens=150, _moa_prepared_request=None,
+                pending_moa_prepared_request=None, messages=messages, api_messages=list(messages),
+                system_message=system_message, user_message="next", active_system_prompt=active_system_prompt,
+                conversation_history=messages[:2], api_call_count=1, compression_attempts=0,
+                max_compression_attempts=3, effective_task_id="task", final_response=None, failed=False,
+                _turn_exit_reason=None, _compression_timeout_exhausted=False,
+                _preflight_compression_blocked=False, _provider_overflow_recovery_pending=False,
+                _last_preflight_pressure=None, turn_compaction_guard=None, current_turn_user_idx=2,
+            )
+        except _StopAtCompression:
+            return
+    raise AssertionError("the deferred request never reached the compressor")
 
 
 class RequestForkConsumerSystemMessageTests(unittest.TestCase):

@@ -19,18 +19,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.conversation_compression import (
-    finalize_context_engine_compression_notification,
-)
+from agent.conversation_compression import finalize_context_engine_compression_notification
 from fork_features.request_fork import FrozenRequest
-
-
-def _frozen_request(messages, tools):
-    return FrozenRequest(
-        body={"model": "test", "input": messages, "tools": tools},
-        fidelity="prepared_parent",
-        captured_session_id="original-session",
-    )
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 class TestCompressionBoundaryHook:
     def _make_agent(self, session_db):
@@ -41,7 +34,7 @@ class TestCompressionBoundaryHook:
                 base_url="https://openrouter.ai/api/v1",
                 model="test/model",
                 quiet_mode=True,
-                session_db=session_db,
+                persistence=session_db,
                 session_id="original-session",
                 skip_context_files=True,
                 skip_memory=True,
@@ -51,10 +44,8 @@ class TestCompressionBoundaryHook:
             return agent
 
     def test_on_session_start_called_with_compression_boundary(self):
-        from hermes_state import SessionDB
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
 
             # Stub the context compressor: we only need to observe the hook.
@@ -109,11 +100,9 @@ class TestCompressionBoundaryHook:
             assert len(comp_calls) == 1
 
     def test_automatic_notification_follows_core_persistence(self):
-        from hermes_state import SessionDB
-
         events = []
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
             compressor = MagicMock()
             compressor.compress.return_value = [
@@ -130,7 +119,7 @@ class TestCompressionBoundaryHook:
                 )
             )
             agent.context_compressor = compressor
-            original_publish = db.publish_compression_child
+            original_publish = db.lineage.publish_compression_child
 
             def _record_publish(*args, **kwargs):
                 result = original_publish(*args, **kwargs)
@@ -138,7 +127,7 @@ class TestCompressionBoundaryHook:
                 return result
 
             with patch.object(
-                db, "publish_compression_child", side_effect=_record_publish
+                db.lineage, "publish_compression_child", side_effect=_record_publish
             ):
                 agent._compress_context(
                     [{"role": "user", "content": "request"}],
@@ -149,10 +138,8 @@ class TestCompressionBoundaryHook:
             assert events == ["persist", "compression"]
 
     def test_failure_before_persistence_does_not_notify(self):
-        from hermes_state import SessionDB
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
             compressor = MagicMock()
             compressor.compress.side_effect = RuntimeError("synthetic compression failure")
@@ -168,10 +155,8 @@ class TestCompressionBoundaryHook:
             compressor.on_session_start.assert_not_called()
 
     def test_no_progress_does_not_notify(self):
-        from hermes_state import SessionDB
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
             compressor = MagicMock()
             compressor.compress.side_effect = lambda messages, **_kwargs: messages
@@ -227,10 +212,8 @@ class TestCompressionBoundaryHook:
 
     def test_hook_failure_does_not_break_compression(self):
         """If the context engine raises from on_session_start, compression still completes."""
-        from hermes_state import SessionDB
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
 
             compressor = MagicMock()
@@ -270,7 +253,7 @@ class TestSessionCompressEvent:
                 base_url="https://openrouter.ai/api/v1",
                 model="test/model",
                 quiet_mode=True,
-                session_db=session_db,
+                persistence=session_db,
                 session_id="original-session",
                 skip_context_files=True,
                 skip_memory=True,
@@ -294,11 +277,9 @@ class TestSessionCompressEvent:
         return compressor
 
     def test_event_emitted_on_compression(self):
-        from hermes_state import SessionDB
-
         events = []
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(
                 db, event_callback=lambda et, ctx: events.append((et, ctx))
             )
@@ -319,6 +300,13 @@ class TestSessionCompressEvent:
             assert ctx["compression_count"] == 1
 
 
+def _frozen_request(messages, tools):
+    return FrozenRequest(
+        body={"model": "test", "input": messages, "tools": tools},
+        fidelity="prepared_parent",
+        captured_session_id="original-session",
+    )
+
 
 class TestGenericCompressionLifecycleHooks:
     def _make_agent(self, session_db):
@@ -330,15 +318,16 @@ class TestGenericCompressionLifecycleHooks:
                 base_url="https://openrouter.ai/api/v1",
                 model="test/model",
                 quiet_mode=True,
-                session_db=session_db,
+                persistence=session_db,
                 session_id="lifecycle-session",
                 skip_context_files=True,
                 skip_memory=True,
             )
+        agent._compression_feasibility_checked = True
         agent.compression_in_place = True
         agent.api_mode = "codex_responses"
         if session_db is not None:
-            agent._ensure_db_session()
+            seed_session(session_db, agent.session_id, "cli")
         return agent
 
     @staticmethod
@@ -364,72 +353,88 @@ class TestGenericCompressionLifecycleHooks:
         compressor._last_feasibility_skip = False
         return compressor
 
-    def test_start_precedes_summary_and_finish_follows_durable_commit(self):
-        from fork_features.request_fork import RequestForkService
-        from hermes_state import SessionDB
+    def test_start_precedes_summary_and_finish_follows_durable_commit(self, tmp_path, monkeypatch, caplog):
+        from hermes_cli import plugins
+        from hermes_cli.plugins_manifest import PluginManifest
 
-        events = []
-        captured = []
+        # Load an actual local plugin package; only provider inference is stubbed.
+        plugin_dir = tmp_path / "continuity-probe"
+        plugin_dir.mkdir()
+        (plugin_dir / "__init__.py").write_text(
+            """events = []
+service = None
+
+def register(ctx):
+    global service
+    service = ctx.request_fork
+    def start(messages, request_messages, tools, compression_id):
+        events.append(('start', compression_id, request_messages, tools, service.capture_current()))
+        messages[0]['content'] = 'mutation of private hook snapshot'
+    def prepare(compression_id, max_context_chars):
+        events.append(('prepare', compression_id, max_context_chars))
+        return {'source': 'continuity-probe', 'context': 'recovery-sentinel'}
+    def finish(compression_id, outcome, persistent_context_source, session_id, old_session_id):
+        events.append(('finish', compression_id, outcome, persistent_context_source, session_id, old_session_id))
+    def post_compaction(session_id):
+        events.append(('post_compaction', session_id))
+    ctx.register_hook('on_compression_start', start)
+    ctx.register_hook('on_compression_prepare_commit', prepare)
+    ctx.register_hook('on_compression_finish', finish)
+    ctx.register_hook('post_compaction', post_compaction)
+    ctx.register_hook('on_session_reset_complete', lambda session_id: None)
+    ctx.register_hook('on_session_delete', lambda session_id: None)
+""",
+            encoding="utf-8",
+        )
+        manager = plugins.PluginManager(scope_key=str(tmp_path))
+        manager._load_plugin(PluginManifest(name="continuity-probe", source="user", path=str(plugin_dir)))
+        loaded = manager._plugins["continuity-probe"]
+        assert loaded.error is None
+        assert "registered unknown hook" not in caplog.text
+        monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+        module = loaded.module
+        db = storage_handle(tmp_path)
+        agent = self._make_agent(db)
+        agent.context_compressor = self._stub_compressor(module.events)
         request_messages = [{"role": "user", "content": "EXACT REQUEST A"}]
-        request_tools = [
-            {"type": "function", "function": {"name": "read_file"}}
-        ]
-        original_request_messages = copy.deepcopy(request_messages)
-        original_request_tools = copy.deepcopy(request_tools)
+        request_tools = [{"type": "function", "name": "read_file", "parameters": {}}]
+        request = _frozen_request(request_messages, request_tools)
+        original_body = request.clone_body()
+        from agent.compaction import conversation_compression_archive as archive
+        real_commit = archive.commit_compaction
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
-            agent = self._make_agent(db)
-            agent.context_compressor = self._stub_compressor(events)
-            original_archive = db.archive_and_compact
+        def record_commit(*args, **kwargs):
+            result = real_commit(*args, **kwargs)
+            persisted = conversation(db, agent.session_id)
+            assert any("recovery-sentinel" in row["content"] and row["display_kind"] == "hidden" for row in persisted)
+            module.events.append(("persist",))
+            return result
 
-            def _archive(*args, **kwargs):
-                result = original_archive(*args, **kwargs)
-                events.append(("persist", {}))
-                return result
-
-            def _invoke(name, **kwargs):
-                if name == "on_compression_start":
-                    captured.append(RequestForkService().capture_current())
-                    assert kwargs["messages"] is not request_messages
-                    assert kwargs["request_messages"] is not request_messages
-                    assert kwargs["tools"] is not request_tools
-                    kwargs["messages"][0]["content"] = "MUTATED HOOK SNAPSHOT"
-                events.append((name, copy.deepcopy(kwargs)))
-                return []
-
-            with (
-                patch.object(db, "archive_and_compact", side_effect=_archive),
-                patch("hermes_cli.lifecycle.has_hook", side_effect=lambda name: name in {"on_compression_start", "on_compression_finish"}),
-                patch("hermes_cli.lifecycle.invoke_hook", side_effect=_invoke),
-            ):
-                agent._compress_context(
-                    [{"role": "user", "content": "TRANSCRIPT"}],
-                    "sys",
-                    approx_tokens=100,
-                    request_fork=_frozen_request(
-                        request_messages,
-                        request_tools,
-                    ),
-                )
-
-        assert [name for name, _ in events] == [
-            "on_compression_start",
-            "compress",
-            "persist",
-            "on_compression_finish",
-        ]
-        assert len(captured) == 1
-        assert events[-1][1]["outcome"] == "committed"
-        assert request_messages == original_request_messages
-        assert request_tools == original_request_tools
+        monkeypatch.setattr(archive, "commit_compaction", record_commit)
+        history = [{"role": "user", "content": "TRANSCRIPT " * 100}]
+        try:
+            agent._compress_context(history, "sys", approx_tokens=100, request_fork=request)
+            assert [event[0] for event in module.events] == [
+                "start", "compress", "prepare", "persist", "post_compaction", "finish",
+            ]
+            _, attempt, captured_messages, captured_tools, captured = module.events[0]
+            assert captured is not None
+            assert captured_messages == request_messages
+            assert captured_tools == request_tools
+            assert module.events[2] == ("prepare", attempt, 64_000)
+            assert module.events[-1] == ("finish", attempt, "committed", "continuity-probe", agent.session_id, agent.session_id)
+            assert request.clone_body() == original_body
+            assert history[0]["content"] == "TRANSCRIPT " * 100
+            with pytest.raises(RuntimeError, match="only inside on_compression_start"):
+                module.service.capture_current()
+        finally:
+            agent.close()
+            manager.unload()
 
     def test_manual_outer_commit_defers_finish_until_host_finalizes(self):
-        from hermes_state import SessionDB
-
         lifecycle = []
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            db = storage_handle(Path(tmpdir))
             agent = self._make_agent(db)
             agent.context_compressor = self._stub_compressor([])
 
@@ -523,4 +528,3 @@ class TestGenericCompressionLifecycleHooks:
         ]
         assert lifecycle[-1][1]["outcome"] == expected_outcome
         assert expected_reason in lifecycle[-1][1]["reason"]
-

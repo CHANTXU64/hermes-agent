@@ -53,7 +53,7 @@ def build_messages_adopt_rematerializer(
     Ambiguous/repeated or multimodal anchors fail closed rather than misordering history.
     """
     import copy
-    from agent.message_content import flatten_message_text
+    from session_rules.turns import flatten_message_text
     from agent.message_sanitization import _sanitize_messages_surrogates
     from fork_features.request_fork import rematerialize_request_after_adopt
 

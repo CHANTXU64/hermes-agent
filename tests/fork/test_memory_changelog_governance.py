@@ -95,7 +95,7 @@ def test_jsonl_baseline_has_one_structured_record_per_existing_entry(
 
     MemoryAuditSink(
         tmp_path,
-        read_entries=MemoryStore.read_entries,
+        read_entries_checked=MemoryStore.read_entries_checked,
     ).initialize()
     records = _read_log_records()
 
@@ -241,8 +241,8 @@ def test_history_returns_only_related_jsonl_records_with_a_fixed_bound(
     )["success"] is True
     assert _call(
         governed_store,
-        action="replace",
-        old_text="Original durable",
+        action="patch",
+        old_text="Original durable entry.",
         content="Updated durable entry.",
         reason="Updated after a correction.",
         evidence="Current user correction.",
@@ -263,7 +263,7 @@ def test_history_returns_only_related_jsonl_records_with_a_fixed_bound(
 
     assert result["success"] is True
     assert result["current_entry"] == "Updated durable entry."
-    assert [record["action"] for record in result["history"]] == ["add", "replace"]
+    assert [record["action"] for record in result["history"]] == ["add", "patch"]
     assert all(
         record["after"] != "Unrelated durable entry."
         for record in result["history"]
@@ -304,7 +304,7 @@ def test_history_does_not_splice_an_older_lineage_when_text_is_reused(
             "evidence": "fixture t1",
         },
         {
-            "action": "replace",
+            "action": "patch",
             "old_text": "A",
             "content": "B",
             "reason": "A became B",
@@ -317,7 +317,7 @@ def test_history_does_not_splice_an_older_lineage_when_text_is_reused(
             "evidence": "fixture t3",
         },
         {
-            "action": "replace",
+            "action": "patch",
             "old_text": "C",
             "content": "A",
             "reason": "C became a new A",
@@ -354,14 +354,14 @@ def test_history_does_not_include_unrelated_changes_from_the_same_batch(
         governed_store,
         operations=[
             {
-                "action": "replace",
+                "action": "patch",
                 "old_text": "Entry A version 1",
                 "content": "Entry A version 2",
                 "reason": "update A",
                 "evidence": "independent batch fixture",
             },
             {
-                "action": "replace",
+                "action": "patch",
                 "old_text": "Entry B version 1",
                 "content": "Entry B version 2",
                 "reason": "update B",
@@ -445,7 +445,7 @@ def test_history_truncates_long_lineage_without_returning_the_full_log(
     for index in range(1, 9):
         assert _call(
             governed_store,
-            action="replace",
+            action="patch",
             old_text=f"version {index - 1}",
             content=f"version {index}",
             reason="r" * 700,
@@ -469,8 +469,8 @@ def test_history_bound_holds_for_one_oversized_structured_record() -> None:
         "timestamp": "t" * 10_000,
         "transaction_id": "q" * 10_000,
         "target": "memory",
-        "action": "replace",
-        "change_type": "replace",
+        "action": "patch",
+        "change_type": "patch",
         "deletion_type": None,
         "reason": "r" * 10_000,
         "evidence": "e" * 10_000,
@@ -556,34 +556,39 @@ def test_background_prompt_does_not_duplicate_repository_design_records() -> Non
     assert "short pre-load trigger" in prompt
 
 
-def test_review_thread_receives_live_governance_context_only_for_memory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("review_memory, enabled, expected", [
+    (True, (True, False), (True, False)),
+    (True, (False, True), (False, True)),
+    (False, (True, True), (False, False)),
+])
+def test_live_context_reaches_only_enabled_store_in_final_review_message(
+    tmp_path, monkeypatch, review_memory, enabled, expected,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
     monkeypatch.setattr(background_review, "get_memory_dir", lambda: tmp_path)
     (tmp_path / "MEMORY.md").write_text("latest disk fact", encoding="utf-8")
-    captured: list[str] = []
-    monkeypatch.setattr(
-        background_review,
-        "_run_review_in_thread",
-        lambda _agent, _messages, prompt, **_kwargs: captured.append(prompt),
+    (tmp_path / "USER.md").write_text("latest user fact", encoding="utf-8")
+    (tmp_path / "SOUL.md").write_text("soul sentinel", encoding="utf-8")
+    fork = SimpleNamespace(
+        _memory_enabled=enabled[0], _user_profile_enabled=enabled[1],
+        run_conversation=Mock(return_value={"completed": True}),
     )
-
-    class Agent:
-        _MEMORY_REVIEW_PROMPT = "memory review"
-        _SKILL_REVIEW_PROMPT = "skill review"
-
-    memory_target, _ = background_review.spawn_background_review_thread(
-        Agent(), [], review_memory=True
+    monkeypatch.setattr(background_review, "build_cache_parity_fork", lambda *a, **kw: (fork, {}, False))
+    monkeypatch.setattr(background_review, "_plugin_skips_skill_review", lambda *a: True if review_memory else False)
+    monkeypatch.setattr(background_review, "_track_review_fork", lambda *a, **kw: None)
+    monkeypatch.setattr(background_review, "_record_review_usage_to_parent", lambda *a, **kw: None)
+    parent = SimpleNamespace(_MEMORY_REVIEW_PROMPT="memory fallback")
+    background_review._run_review_fork(
+        parent, [], "initial prompt", None, None, background_review._ReviewForkState(),
+        review_memory=review_memory,
     )
-    memory_target()
-    assert "latest disk fact" in captured[-1]
-
-    skill_target, _ = background_review.spawn_background_review_thread(
-        Agent(), [], review_skills=True
-    )
-    skill_target()
-    assert "latest disk fact" not in captured[-1]
+    msg = fork.run_conversation.call_args.kwargs["user_message"]
+    assert ("latest disk fact" in msg, "latest user fact" in msg) == expected
+    assert "soul sentinel" not in msg
+    if review_memory:
+        assert "memory fallback" in msg
 
 
 def test_changelog_failure_rolls_back_memory_write(
@@ -607,7 +612,7 @@ def test_changelog_failure_rolls_back_memory_write(
     assert result["success"] is False
     assert "rolled back" in result["error"]
     assert governed_store.memory_entries == []
-    assert (memory_module.get_memory_dir() / "MEMORY.md").read_text(encoding="utf-8") == ""
+    assert not (memory_module.get_memory_dir() / "MEMORY.md").exists()
 
 
 def test_corrupt_changelog_rolls_back_memory_write(
@@ -627,7 +632,7 @@ def test_corrupt_changelog_rolls_back_memory_write(
     assert result["success"] is False
     assert "rolled back" in result["error"]
     assert governed_store.memory_entries == []
-    assert (memory_module.get_memory_dir() / "MEMORY.md").read_text(encoding="utf-8") == ""
+    assert not (memory_module.get_memory_dir() / "MEMORY.md").exists()
     assert log_path.read_bytes() == b"\xff\xfe"
 
 
@@ -648,7 +653,7 @@ def test_invalid_jsonl_changelog_rolls_back_memory_write(
     assert result["success"] is False
     assert "rolled back" in result["error"]
     assert governed_store.memory_entries == []
-    assert (memory_module.get_memory_dir() / "MEMORY.md").read_text(encoding="utf-8") == ""
+    assert not (memory_module.get_memory_dir() / "MEMORY.md").exists()
     assert log_path.read_text(encoding="utf-8") == "{not valid json}\n"
 
 

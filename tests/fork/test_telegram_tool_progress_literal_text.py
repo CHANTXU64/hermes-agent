@@ -140,4 +140,4 @@ async def test_literal_progress_text_bypasses_telegram_rich_and_markdown_on_send
     assert edited.success is True
     edit_kwargs = adapter._bot.edit_message_text.call_args.kwargs
     assert edit_kwargs["text"] == RAW_PROGRESS
-    assert edit_kwargs["parse_mode"] is None
+    assert edit_kwargs.get("parse_mode") is None

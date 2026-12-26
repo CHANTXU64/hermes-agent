@@ -18,7 +18,7 @@ _IDENTITY_FIELDS = (
 
 
 def _fingerprint(messages: list) -> str:
-    from hermes_state_messages import SessionMessagesMixin
+    from session_rules.turns import _loaded_view_content
 
     rows = [{key: row[key] for key in _IDENTITY_FIELDS if row.get(key) is not None}
             for row in messages]
@@ -26,7 +26,7 @@ def _fingerprint(messages: list) -> str:
         if "content" in row:
             # Match exactly the database loader's projection, without changing
             # either the live history or the already-frozen native request.
-            row["content"] = SessionMessagesMixin._loaded_view_content(row.get("role", ""), row["content"])
+            row["content"] = _loaded_view_content(row.get("role", ""), row["content"])
     raw = json.dumps(rows, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
 

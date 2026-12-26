@@ -379,7 +379,7 @@ def review_action(
         )
         user_prompt = (
             f"Flagged as: {description}\n\n"
-            f"<execution_cwd>{json.dumps(cwd or os.getcwd(), ensure_ascii=False)}</execution_cwd>\n\n"
+            f"<execution_cwd>{json.dumps(os.getcwd() if cwd is None else cwd or None, ensure_ascii=False)}</execution_cwd>\n\n"
             f"Action kind: {source_kind}\n<command>\n{action}\n</command>\n\n"
             f"<direct_script_evidence>\n{json.dumps(script_evidence, ensure_ascii=False)}\n"
             "</direct_script_evidence>\n\n"

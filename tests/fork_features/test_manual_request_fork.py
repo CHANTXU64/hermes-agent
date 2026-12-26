@@ -9,6 +9,9 @@ from agent.conversation_loop import _canonicalize_api_tool_calls  # bootstrap be
 from agent.transports.codex import ResponsesApiTransport
 from agent.turn_api_call import perform_api_call
 from agent.turn_retry_state import TurnRetryState
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _source():
@@ -27,7 +30,12 @@ def _source():
 def _physical_call(source, history, body):
     capture = {}
     response = SimpleNamespace(choices=[])
-    source._interruptible_api_call = lambda request: response
+    def fake_transport(request):
+        from fork_features.request_fork.wire import observe_physical_request
+        observe_physical_request(source, request)
+        return response
+
+    source._interruptible_api_call = fake_transport
     with (
         patch("hermes_cli.lifecycle.has_hook", return_value=True),
         patch("hermes_cli.middleware.run_llm_execution_middleware",
@@ -40,7 +48,7 @@ def _physical_call(source, history, body):
             _retry=TurnRetryState(), thinking_spinner=None, retry_count=0,
             api_call_count=1, api_request_id="request-one", effective_task_id="session-one",
             turn_id="turn-one", interrupted=False, messages=history,
-            current_turn_user_idx=len(history) - 1, _physical_request_capture=capture,
+            _physical_request_capture=capture,
         )
     assert verdict.response is response
     assert capture.get("request_fork") is not None
@@ -179,7 +187,10 @@ def test_new_capture_replaces_old_request_and_none_clears_it():
     assert reuse_manual_request(parent, target, history) is None
 
 
-def test_real_turn_then_manual_fork_preserves_official_recall_replay(monkeypatch):
+def test_real_turn_then_manual_fork_preserves_official_recall_replay(monkeypatch, request):
+    import json
+    import httpx
+    from openai import OpenAI
     from run_agent import AIAgent
     from fork_features.request_fork import build_out_of_turn_compression_request_snapshot
 
@@ -192,6 +203,7 @@ def test_real_turn_then_manual_fork_preserves_official_recall_replay(monkeypatch
         skip_context_files=True, skip_memory=True, max_iterations=2,
         platform="telegram", ephemeral_system_prompt="LIVE GATEWAY CONTEXT",
     )
+    request.addfinalizer(agent.close)
     agent._disable_streaming = True
     agent._cleanup_task_resources = lambda task_id: None
     agent._save_trajectory = lambda *a, **kw: None
@@ -203,18 +215,27 @@ def test_real_turn_then_manual_fork_preserves_official_recall_replay(monkeypatch
             return [{"context": "CURRENT-RECALL-SENTINEL"}]
         return []
 
-    def call(body):
-        bodies.append(deepcopy(body))
-        return SimpleNamespace(
-            output=[SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="OK")])],
-            usage=SimpleNamespace(input_tokens=20, output_tokens=2, total_tokens=22),
-            status="completed", model="gpt-6.1-sol",
-        )
+    def http_send(request):
+        assert request.url.path == "/v1/responses"
+        bodies.append(json.loads(request.content))
+        message = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+        response = {"id": "resp_1", "model": bodies[-1]["model"], "status": "completed", "output": [message],
+                    "usage": {"input_tokens": 20, "output_tokens": 2, "total_tokens": 22}}
+        events = [{"type": "response.output_item.done", "output_index": 0, "item": message},
+                  {"type": "response.completed", "response": response}]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+
+    def new_client(**_):
+        return OpenAI(base_url=agent.base_url, api_key="test", max_retries=0,
+                      http_client=httpx.Client(transport=httpx.MockTransport(http_send)))
 
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", hook)
-    monkeypatch.setattr(agent, "_interruptible_api_call", call)
+    monkeypatch.setattr(agent, "_create_request_openai_client", new_client)
     first = agent.run_conversation("first question")
-    assert first["completed"] is True
+    assert first["completed"] is True and first["final_response"] == "OK"
+    assert len(bodies) == 1 and bodies[0]["stream"] is True
     assert "CURRENT-RECALL-SENTINEL" in str(bodies[-1])
     assert first["messages"][0]["content"] == "first question"
     assert "CURRENT-RECALL-SENTINEL" in first["messages"][0]["api_content"]
@@ -228,13 +249,15 @@ def test_real_turn_then_manual_fork_preserves_official_recall_replay(monkeypatch
     fork = snapshot.clone_body()
     assert fork["instructions"] == bodies[-1]["instructions"]
     assert fork["prompt_cache_key"] == bodies[-1]["prompt_cache_key"]
-    assert fork["input"][:len(bodies[-1]["input"])] == bodies[-1]["input"]
+    assert fork["input"][:-1] == bodies[0]["input"]
+    assert fork["input"][-1]["role"] == "assistant" and "OK" in str(fork["input"][-1])
+    assert len(bodies) == 1  # manual reconstruction must not issue an extra request
     injection[0] = False
     second = agent.run_conversation("second question", conversation_history=first["messages"])
-    assert second["completed"] is True
-    assert "CURRENT-RECALL-SENTINEL" in str(bodies[-1])
+    assert second["completed"] is True and second["final_response"] == "OK"
+    assert len(bodies) == 2
+    assert str(bodies[-1]["input"]).count("CURRENT-RECALL-SENTINEL") == 1
     assert bodies[-1]["input"][:len(bodies[0]["input"])] == bodies[0]["input"]
-    agent.close()
 
 
 def test_real_agent_manual_reconstruction_uses_current_preflight_api(monkeypatch):
@@ -262,7 +285,6 @@ def test_real_agent_manual_reconstruction_uses_current_preflight_api(monkeypatch
 @pytest.mark.parametrize("mode", ["codex_responses", "anthropic_messages"])
 @pytest.mark.parametrize("padded", [False, True])
 def test_manual_prefix_survives_real_database_roundtrip(tmp_path, mode, padded):
-    from hermes_state import SessionDB
     from fork_features.request_fork import FrozenRequest
     from fork_features.request_fork.manual import remember_manual_request, reuse_manual_request
 
@@ -299,27 +321,24 @@ def test_manual_prefix_survives_real_database_roundtrip(tmp_path, mode, padded):
     frozen = FrozenRequest(body=body, api_mode=mode, fidelity="failed_wire",
                            captured_session_id=parent.session_id)
     remember_manual_request(parent, frozen, history)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    try:
-        db.create_session(parent.session_id, source="telegram")
-        db.append_messages_batch(parent.session_id, [*deepcopy(history), {"role": "assistant", "content": "done"}])
-        reloaded = db.get_messages_as_conversation(parent.session_id)
-        assert len(reloaded) == len(history) + 1
-        if mode == "anthropic_messages":
-            assert "anthropic_content_blocks" not in reloaded[1]
-        result = reuse_manual_request(parent, target, reloaded)
-        assert result is not None, "ordinary DB reload must not silently fall back to the reduced-tool rebuild"
-        assert result.fidelity == "reused_out_of_turn"
-        after = result.clone_body()
-        assert after[result.input_key][:-1] == body[result.input_key]
-        assert "done" in str(after[result.input_key][-1])
-        assert frozen.clone_body() == body
-        tampered = deepcopy(reloaded)
-        tampered[0]["content"] = "a different user instruction"
-        assert reuse_manual_request(parent, target, tampered) is None
-        tampered = deepcopy(reloaded)
-        reasoning_key = "reasoning_details" if mode == "anthropic_messages" else "codex_reasoning_items"
-        tampered[1][reasoning_key] = [{"type": "reasoning", "signature": "changed"}]
-        assert reuse_manual_request(parent, target, tampered) is None
-    finally:
-        db.close()
+    db = storage_handle(tmp_path)
+    seed_session(db, parent.session_id, "telegram")
+    seed_messages(db, parent.session_id, *deepcopy(history), {"role": "assistant", "content": "done"})
+    reloaded = conversation(db, parent.session_id)
+    assert len(reloaded) == len(history) + 1
+    if mode == "anthropic_messages":
+        assert "anthropic_content_blocks" not in reloaded[1]
+    result = reuse_manual_request(parent, target, reloaded)
+    assert result is not None, "ordinary DB reload must not silently fall back to the reduced-tool rebuild"
+    assert result.fidelity == "reused_out_of_turn"
+    after = result.clone_body()
+    assert after[result.input_key][:-1] == body[result.input_key]
+    assert "done" in str(after[result.input_key][-1])
+    assert frozen.clone_body() == body
+    tampered = deepcopy(reloaded)
+    tampered[0]["content"] = "a different user instruction"
+    assert reuse_manual_request(parent, target, tampered) is None
+    tampered = deepcopy(reloaded)
+    reasoning_key = "reasoning_details" if mode == "anthropic_messages" else "codex_reasoning_items"
+    tampered[1][reasoning_key] = [{"type": "reasoning", "signature": "changed"}]
+    assert reuse_manual_request(parent, target, tampered) is None

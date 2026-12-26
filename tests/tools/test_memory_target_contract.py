@@ -1,5 +1,7 @@
 """Memory calls must name one store before writing or staging a proposal."""
 
+from tests.fork_features.memory_fixtures import audited_args
+
 import copy
 import json
 from types import SimpleNamespace
@@ -11,10 +13,11 @@ from hermes_cli.config import load_config, save_config
 from tools.memory_tool import MemoryStore, apply_memory_pending
 from tools.registry import registry
 from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
-from tools import write_approval as wa
+from approval import write_approval as wa
 
 
 def _call(route, store, args):
+    args = audited_args(args)
     if route == "store":
         return store.apply_batch(args.get("target"), args["operations"])
     if route == "replay":
@@ -46,8 +49,8 @@ def test_invalid_targets_leave_files_and_pending_queue_unchanged(
     save_config(config)
     # A bad target in a later operation must reject the entire batch.
     args = {**target_fields, "operations": [
-        {"action": "add", "content": "First fact", "reason": "Fixture fact", "evidence": "Fixture source"},
-        {"action": "add", "content": "Second fact", "reason": "Fixture fact", "evidence": "Fixture source", **nested_fields},
+        {"action": "add", "content": "First fact"},
+        {"action": "add", "content": "Second fact", **nested_fields},
     ]}
     original = copy.deepcopy(args)
     token = set_current_write_origin(origin)
@@ -72,7 +75,7 @@ def test_nested_target_matching_the_call_is_accepted(route, nested):
     for name in ("memory", "user"):
         assert store.add(name, f"Existing {name} fact")["success"]
     memory_before = store._path_for("memory").read_bytes()
-    args = {"target": "user", "operations": [{"action": "add", "content": "Fact", "reason": "Fixture fact", "evidence": "Fixture source", "target": nested}]}
+    args = {"target": "user", "operations": [{"action": "add", "content": "Fact", "target": nested}]}
     assert _call(route, store, args)["success"] is True
     fresh = MemoryStore()
     fresh.load_from_disk()
@@ -91,7 +94,7 @@ def test_missing_target_can_be_corrected_without_writing_to_the_other_store(rout
     other = "user" if target == "memory" else "memory"
     other_before = store._path_for(other).read_bytes()
     snapshot = store.format_for_system_prompt(target)
-    operation = {"action": "add", "content": "User prefers metric units", "reason": "Fixture preference", "evidence": "Fixture statement"}
+    operation = {"action": "add", "content": "User prefers metric units"}
     args = {"operations": [operation]} if batch else operation
     rejected = _call(route, store, args)
     assert rejected["success"] is False, rejected

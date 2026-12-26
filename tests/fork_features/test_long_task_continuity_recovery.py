@@ -22,7 +22,7 @@ def _build(agent, *, memory="", plugin=""):
     result, _ = build_api_messages(
         agent, source, current_turn_user_idx=0,
         ext_prefetch_cache=memory, plugin_user_context=plugin,
-        moa_config=None, active_system_prompt="",
+        active_system_prompt="",
     )
     assert source == [{"role": "user", "content": "REAL USER WORDS"}]
     return result

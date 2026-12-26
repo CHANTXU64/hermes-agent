@@ -3,7 +3,7 @@
 The TUI routes ``/undo`` through ``command.dispatch`` (it's in
 ``_PENDING_INPUT_COMMANDS`` because the CLI handler queues input the
 slash-worker subprocess can't read). The server handles it directly,
-mutates SessionDB to soft-delete rows, refreshes the in-memory session
+mutates the session store to soft-delete rows, refreshes the in-memory session
 history, fires the dedicated memory rewind hook in the session profile, and
 returns ``{"type": "prefill", "message": <text>, "notice": ...}`` so
 the Ink client drops the message into the composer for editing.
@@ -21,7 +21,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 @pytest.fixture()
@@ -67,7 +69,7 @@ def server(hermes_home):
 
 @pytest.fixture()
 def db(hermes_home):
-    return SessionDB(db_path=hermes_home / "state.db")
+    return storage_handle(hermes_home)
 
 
 @pytest.fixture()
@@ -75,11 +77,11 @@ def session_with_history(server, db):
     """Build a session with 3 user turns + assistant replies persisted in DB."""
     sid = "sid-undo"
     session_key = "tui-undo-1"
-    db.create_session(session_key, source="tui")
+    seed_session(db, session_key, "tui")
     for i in range(1, 4):
-        db.append_message(session_key, "user", f"question {i}")
-        db.append_message(session_key, "assistant", f"answer {i}")
-    history = db.get_messages_as_conversation(session_key)
+        seed_messages(db, session_key, {"role": "user", "content": f"question {i}"},
+                      {"role": "assistant", "content": f"answer {i}"})
+    history = conversation(db, session_key)
     agent = MagicMock()
     agent._memory_manager = MagicMock()
     agent._last_flushed_db_idx = len(history)
@@ -152,10 +154,14 @@ def test_undo_rejects_invalid_count(server, session_with_history):
 def test_undo_soft_deletes_rows_in_db(server, session_with_history, db):
     sid, session_key, _, _ = session_with_history
     _call(server, "command.dispatch", session_id=sid, name="undo", arg="")
-    all_rows = db.get_messages(session_key, include_inactive=True)
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    from tests.fixtures.storage_read import session_row, transcript_rows
+
+    all_rows = transcript_rows(db, session_key, TranscriptRead(view=TranscriptView.ALL))
     assert len(all_rows) == 6
-    assert len([r for r in all_rows if r["active"] == 1]) == 4
-    assert db.get_session(session_key)["rewind_count"] == 1
+    assert len(transcript_rows(db, session_key)) == 4
+    session = session_row(db, session_key)
+    assert session is not None and session["rewind_count"] == 1
 
 
 def test_undo_notifies_memory_provider(server, session_with_history):

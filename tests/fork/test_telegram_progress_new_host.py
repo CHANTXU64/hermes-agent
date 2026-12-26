@@ -83,7 +83,7 @@ async def test_literal_adapter_send_and_final_edit_never_parse_markup():
     assert obj._bot.send_message.call_args.kwargs["parse_mode"] is None
     assert (await obj.edit_message("12345", "1", raw, finalize=True, metadata=metadata)).success
     assert obj._bot.edit_message_text.call_args.kwargs["text"] == raw
-    assert obj._bot.edit_message_text.call_args.kwargs["parse_mode"] is None
+    assert obj._bot.edit_message_text.call_args.kwargs.get("parse_mode") is None
     obj._bot.do_api_request.assert_not_called()
 
 
@@ -102,3 +102,60 @@ async def test_literal_overflow_edit_keeps_control_characters_and_topic():
     assert all(len(chunk.encode("utf-16-le")) // 2 <= obj.MAX_MESSAGE_LENGTH for chunk in chunks)
     assert all(call.kwargs.get("message_thread_id") == 17 for call in obj._bot.send_message.call_args_list)
     obj._bot.do_api_request.assert_not_called()
+
+
+def test_progress_rollover_does_not_repair_literal_markdown_fences():
+    host = renderer(Platform.TELEGRAM, "verbose")
+    st = SimpleNamespace(_progress_len_fn=lambda s: len(s.encode("utf-16-le")) // 2,
+                         _PROGRESS_TEXT_LIMIT=64, plain_text=True)
+    raw = "```bash\n" + "🧱 || x_y " * 20
+    chunks = host._cap_sized_pieces(st, raw)
+    assert len(chunks) > 1
+    assert "".join(re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in chunks) == raw
+    assert all(st._progress_len_fn(chunk) <= st._PROGRESS_TEXT_LIMIT for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_literal_send_chunks_a_rich_shaped_payload_without_parsing():
+    obj = adapter()
+    obj.MAX_MESSAGE_LENGTH = 64
+    raw = "| Name | Value |\n| --- | --- |\n" + "| 🧱 | ||x_y|| |\n" * 10
+    assert obj._should_attempt_rich(raw)
+    metadata = tool_progress_delivery_metadata(platform=Platform.TELEGRAM)
+    assert (await obj.send("12345", raw, metadata=metadata)).success
+    obj._bot.do_api_request.assert_not_awaited()
+    calls = obj._bot.send_message.await_args_list
+    texts = [call.kwargs["text"] for call in calls]
+    assert len(texts) > 1
+    assert "".join(re.sub(r" \(\d+/\d+\)$", "", text) for text in texts) == raw
+    assert all(len(text.encode("utf-16-le")) // 2 <= obj.MAX_MESSAGE_LENGTH for text in texts)
+    assert all(call.kwargs["parse_mode"] is None for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_literal_overflow_edit_resumes_only_the_unsent_tail():
+    from telegram.error import RetryAfter
+
+    obj = adapter()
+    obj.MAX_MESSAGE_LENGTH = 64
+    raw = "| Name | Value |\n| --- | --- |\n" + "| 🧱 | ||x_y|| |\n" * 10
+    assert obj._rich_eligible(raw)
+    metadata = tool_progress_delivery_metadata({"thread_id": "17"}, platform=Platform.TELEGRAM)
+    obj._bot.send_message.side_effect = RetryAfter(120)
+
+    result = await obj.edit_message("12345", "1", raw, finalize=True, metadata=metadata)
+
+    assert result.raw_response["delivered_chunks"] == 1
+    refused_text = obj._bot.send_message.await_args.kwargs["text"]
+    obj._bot.send_message.reset_mock(side_effect=True)
+    obj._bot.send_message.return_value = SimpleNamespace(message_id=2)
+    resumed = await obj._resume_partial_send("12345", result, reply_to=None, metadata=metadata)
+
+    assert resumed and resumed.success
+    obj._bot.edit_message_text.assert_awaited_once()
+    calls = obj._bot.send_message.await_args_list
+    assert calls[0].kwargs["text"] == refused_text
+    assert all(call.kwargs["message_thread_id"] == 17 and call.kwargs["parse_mode"] is None for call in calls)
+    texts = [obj._bot.edit_message_text.await_args.kwargs["text"], *(call.kwargs["text"] for call in calls)]
+    assert "".join(re.sub(r" \(\d+/\d+\)$", "", text) for text in texts) == raw
+    obj._bot.do_api_request.assert_not_awaited()

@@ -18,13 +18,24 @@ from fork_features.approval.script_evidence import (
 )
 from fork_features.approval.smart_review import SmartApprovalResult
 from tools.todo_tool import TODO_INJECTION_HEADER
-from tools.approval import (
-    _fork_approval_policy,
-    _smart_approve,
-    check_all_command_guards,
-    check_execute_code_guard,
-    clear_session,
-)
+from approval import context as approval_context
+from approval.gate import check_execute_code_guard as _check_execute_code_guard, check_all_command_guards as _check_all_command_guards, clear_session
+from fork_features.approval.runtime import build_policy as _fork_approval_policy, read_local_script
+
+
+def _smart_approve(command, description, *, approval_context=None, **kwargs):
+    policy = _fork_approval_policy(for_review=True)
+    return (policy.with_context(approval_context) if approval_context else policy).review(command, description, **kwargs)
+
+
+def check_all_command_guards(command, env_type, **kwargs):
+    kwargs.setdefault("read_script", read_local_script)
+    return _check_all_command_guards(command, env_type, **kwargs)
+
+
+def check_execute_code_guard(code, env_type, **kwargs):
+    kwargs.setdefault("read_script", read_local_script)
+    return _check_execute_code_guard(code, env_type, **kwargs)
 
 
 def _assistant_tool_call(call_id: str, name: str, arguments: dict) -> dict:
@@ -370,10 +381,10 @@ def test_standard_development_commands_bypass_smart_review_when_baseline_safe(
     ruff.write_bytes(b"\xcf\xfa\xed\xfe\x00compiled-tool")
     ruff.chmod(0o755)
 
-    with patch("tools.approval._get_approval_mode", return_value="smart"), patch(
-        "tools.approval.detect_dangerous_command",
+    with patch("approval.context._get_approval_mode", return_value="smart"), patch(
+        "approval.gate.detect_dangerous_command",
         return_value=(False, None, None),
-    ), patch("tools.approval._invoke_smart_approve") as smart_review:
+    ), patch("fork_features.approval.runtime.review_action") as smart_review:
         pytest_result = check_all_command_guards(
             "python -m pytest -q tests/tools/test_approval.py",
             "local",
@@ -425,31 +436,6 @@ def test_smart_review_display_uses_configured_language(monkeypatch):
     )
 
 
-def test_user_denial_message_uses_configured_language(monkeypatch):
-    monkeypatch.setenv("HERMES_LANGUAGE", "zh")
-    chinese_token = set_smart_approval_context(
-        {"latest_user_message": "Ask me first", "clarifications": []}
-    )
-    try:
-        chinese = _fork_approval_policy().format_repeat_denial("denied", "范围不对")
-    finally:
-        reset_smart_approval_context(chinese_token)
-
-    monkeypatch.setenv("HERMES_LANGUAGE", "en")
-    english_token = set_smart_approval_context(
-        {"latest_user_message": "请先让我确认", "clarifications": []}
-    )
-    try:
-        english = _fork_approval_policy().format_repeat_denial("denied", "wrong scope")
-    finally:
-        reset_smart_approval_context(english_token)
-
-    assert chinese.startswith("已阻止：用户不允许执行这项操作。")
-    assert "用户给出的原因：“范围不对”" in chinese
-    assert "不要重试、改写、拆分或换用其他路径" in chinese
-    assert english.startswith("BLOCKED: The user does not permit this operation.")
-
-
 def test_terminal_auto_approval_note_uses_configured_language(monkeypatch):
     from tools.terminal_tool import _format_approval_note
 
@@ -477,8 +463,6 @@ def test_terminal_auto_approval_note_uses_configured_language(monkeypatch):
 
 
 def test_command_guard_preserves_structured_review_and_observer_fields(monkeypatch):
-    from tools import approval_context
-
     review = SmartApprovalResult(
         decision="approve",
         risk_level="medium",
@@ -489,15 +473,15 @@ def test_command_guard_preserves_structured_review_and_observer_fields(monkeypat
 
     monkeypatch.setenv("HERMES_EXEC_ASK", "1")
     monkeypatch.setenv("HERMES_LANGUAGE", "zh")
-    monkeypatch.setattr("tools.approval._YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr("tools.approval._get_approval_mode", lambda: "smart")
-    monkeypatch.setattr("tools.approval.is_approved", lambda *_args: False)
+    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "smart")
+    monkeypatch.setattr("approval.gate.is_approved", lambda *_args: False)
     monkeypatch.setattr(
-        "tools.approval.detect_dangerous_command",
+        "approval.gate.detect_dangerous_command",
         lambda _command: (True, "remote-write", "remote mutation"),
     )
     monkeypatch.setattr(
-        "tools.approval._invoke_smart_approve",
+        "fork_features.approval.runtime.review_action",
         lambda *_args, **_kwargs: review,
     )
     monkeypatch.setattr(
@@ -538,27 +522,27 @@ def test_smart_escalation_reaches_human_with_localized_review_and_denial(
     prompted = {}
 
     monkeypatch.setenv("HERMES_LANGUAGE", "zh")
-    monkeypatch.setattr("tools.approval._YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr("tools.approval._get_approval_mode", lambda: "smart")
-    monkeypatch.setattr("tools.approval.is_approved", lambda *_args: False)
+    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "smart")
+    monkeypatch.setattr("approval.gate.is_approved", lambda *_args: False)
     monkeypatch.setattr(
-        "tools.approval._presence",
+        "approval.gate._presence",
         lambda _callback=None: (lambda *_args, **_kwargs: "deny", True, False, False),
     )
     monkeypatch.setattr(
-        "tools.approval.detect_dangerous_command",
+        "approval.gate.detect_dangerous_command",
         lambda _command: (True, "remote-write", "remote mutation"),
     )
     monkeypatch.setattr(
-        "tools.approval._invoke_smart_approve",
+        "fork_features.approval.runtime.review_action",
         lambda *_args, **_kwargs: review,
     )
     monkeypatch.setattr(
-        "tools.approval._present_with_selected_transport",
+        "approval.gate._present_with_selected_transport",
         lambda **_kwargs: None,
     )
     monkeypatch.setattr(
-        "tools.approval._transport_choice",
+        "approval.gate._transport_choice",
         lambda *_args, **_kwargs: (None, None),
     )
 
@@ -566,15 +550,15 @@ def test_smart_escalation_reaches_human_with_localized_review_and_denial(
         prompted["description"] = description
         return "deny"
 
-    monkeypatch.setattr("tools.approval.prompt_dangerous_approval", deny_prompt)
+    monkeypatch.setattr("approval.gate.prompt_dangerous_approval", deny_prompt)
 
     result = check_all_command_guards("deploy --apply", "local")
 
     assert prompted["description"] == (
-        "智能审批：风险等级=中，授权状态=不明确。需要用户确认远端写入范围。"
+        "remote mutation — 智能审批：风险等级=中，授权状态=不明确。需要用户确认远端写入范围。"
     )
     assert result["approved"] is False
-    assert result["message"].startswith("已阻止：用户不允许执行这项操作。")
+    assert result["outcome"] == "denied"
 
 
 def test_shell_heredoc_is_inline_code_not_external_script_evidence(tmp_path: Path):
@@ -768,18 +752,18 @@ def test_terminal_smart_review_reads_direct_script_once(monkeypatch, tmp_path: P
         llm_call.update(kwargs)
         return response
 
-    monkeypatch.setattr("tools.approval._get_approval_mode", lambda: "smart")
-    monkeypatch.setattr("tools.approval._is_interactive_cli", lambda: True)
+    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "smart")
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
     monkeypatch.setattr(
-        "tools.approval.is_current_session_yolo_enabled", lambda: False
+        "approval.gate.is_current_session_yolo_enabled", lambda: False
     )
     monkeypatch.setattr(
-        "tools.approval._command_matches_permanent_allowlist", lambda _command: False
+        "approval.gate._command_matches_permanent_allowlist", lambda _command: False
     )
     monkeypatch.setattr("fork_features.approval.runtime.call_approval_llm", call_llm)
 
     with patch(
-        "tools.approval.detect_dangerous_command", return_value=(False, None, None),
+        "approval.gate.detect_dangerous_command", return_value=(False, None, None),
     ):
         result = check_all_command_guards(
             "python entry.py",
@@ -837,9 +821,9 @@ result = terminal({command!r}, timeout=180, workdir={str(outer)!r})
     monkeypatch.setenv("HERMES_EXEC_ASK", "1")
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
-    monkeypatch.setattr("tools.approval._get_approval_mode", lambda: "smart")
-    monkeypatch.setattr("tools.approval._YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr("tools.approval.is_approved", lambda *args: False)
+    monkeypatch.setattr("approval.context._get_approval_mode", lambda: "smart")
+    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr("approval.gate.is_approved", lambda *args: False)
     monkeypatch.setattr("fork_features.approval.runtime.call_approval_llm", call_llm)
 
     result = check_execute_code_guard(
@@ -970,7 +954,7 @@ def _smart_system_prompt_for(
     }
     with (
         patch("agent.auxiliary_client.call_llm", return_value=response) as call_llm,
-        patch("tools.approval._get_smart_policy", return_value=""),
+        patch("approval.smart._get_smart_policy", return_value=""),
     ):
         _smart_approve(command, "flagged", approval_context=context)
     return call_llm.call_args.kwargs["messages"][0]["content"]
@@ -1203,11 +1187,11 @@ def test_direct_script_is_smart_reviewed_even_when_shell_text_is_not_flagged(
     monkeypatch.setenv("HERMES_SESSION_KEY", session_key)
     monkeypatch.setenv("HERMES_EXEC_ASK", "1")
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
-    monkeypatch.setattr("tools.approval._YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr("tools.approval._get_approval_config", lambda: {"mode": "smart"})
+    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr("approval.context._get_approval_config", lambda: {"mode": "smart"})
     review = SmartApprovalResult("approve", "low", "sufficient", "脚本内容与任务一致。")
 
-    with patch("tools.approval._smart_approve", return_value=review) as smart_review:
+    with patch("fork_features.approval.runtime.review_action", return_value=review) as smart_review:
         result = check_all_command_guards(
             "bash deploy.sh", "local", cwd=str(tmp_path)
         )

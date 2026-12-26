@@ -17,6 +17,8 @@ These tests guard the schema against regressing back to a shape strict
 backends reject.
 """
 
+from tests.fork_features.memory_fixtures import audited_args
+
 import json
 
 from tools.memory_tool import MEMORY_SCHEMA, MemoryStore
@@ -33,8 +35,6 @@ def test_memory_schema_has_no_forbidden_top_level_combinators():
             "Codex backend (chatgpt.com/backend-api/codex). Per-action "
             "required-field checks belong in the runtime handler, not the schema."
         )
-
-
 
 
 def test_memory_schema_exposes_bounded_history_without_full_log_reads():
@@ -61,35 +61,20 @@ def test_memory_schema_does_not_duplicate_repository_design_records():
     assert "short pre-load trigger" in description
 
 
-def _governed_handler():
-    """Supply explicit audit fixture metadata to the actual registry handler."""
-    import copy
-
-    actual = registry.get_entry("memory").handler
-    def call(payload, **kwargs):
-        payload = copy.deepcopy(payload)
-        for op in payload.get("operations") or [payload]:
-            op.setdefault("reason", "Exercise official storage behavior")
-            op.setdefault("evidence", "Verified test fixture")
-            if op.get("action") == "remove":
-                op.setdefault("deletion_type", "safe")
-        return actual(payload, **kwargs)
-    return call
-
-
-def test_governed_schema_preserves_history_and_legacy_shapes_still_write(tmp_path, monkeypatch):
-    """Keep Fork audit/history fields while testing official legacy-shape compatibility."""
+def test_schema_advertises_batch_writes_and_history_and_legacy_shapes_still_write(tmp_path, monkeypatch):
+    """The schema advertises one shape (target + operations[]) with no alias; the handler still
+    accepts the top-level single-op shape and the new_text alias models and transcripts send."""
     params = MEMORY_SCHEMA["parameters"]
-    assert {"target", "operations", "reason", "evidence", "action"} <= set(params["properties"])
-    assert "history" in params["properties"]["action"]["enum"]
+    assert set(params["properties"]) == {"target", "operations", "action", "old_text"}
+    assert "new_text" not in json.dumps(params)
 
     monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
     store = MemoryStore(memory_char_limit=500, user_char_limit=300)
     store.load_from_disk()
-    handler = _governed_handler()
-    assert json.loads(handler({"action": "add", "target": "memory", "new_text": "alpha fact"}, store=store))["success"]
+    handler = registry.get_entry("memory").handler
+    assert json.loads(handler(audited_args({"action": "add", "target": "memory", "new_text": "alpha fact"}), store=store))["success"]
     batch = {"target": "memory", "operations": [{"action": "patch", "old_text": "alpha", "new_text": "beta"}]}
-    assert json.loads(handler(batch, store=store))["success"]
+    assert json.loads(handler(audited_args(batch), store=store))["success"]
     assert store.memory_entries == ["beta fact"]
 
 
@@ -99,15 +84,15 @@ def test_advertised_one_item_remove_deletes_the_last_entry_but_a_multi_op_batch_
     monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
     store = MemoryStore(memory_char_limit=500, user_char_limit=300)
     store.load_from_disk()
-    handler = _governed_handler()
+    handler = registry.get_entry("memory").handler
     for fact in ("alpha fact", "beta fact"):
-        assert json.loads(handler({"target": "user", "operations": [{"action": "add", "content": fact}]}, store=store))["success"]
+        assert json.loads(handler(audited_args({"target": "user", "operations": [{"action": "add", "content": fact}]}), store=store))["success"]
     both = [{"action": "remove", "old_text": "alpha"}, {"action": "remove", "old_text": "beta"}]
-    refused = json.loads(handler({"target": "user", "operations": both}, store=store))
+    refused = json.loads(handler(audited_args({"target": "user", "operations": both}), store=store))
     assert not refused["success"] and "one-item" in refused["error"]
     assert store.user_entries == ["alpha fact", "beta fact"]
     for old in ("alpha", "beta"):
-        assert json.loads(handler({"target": "user", "operations": [{"action": "remove", "old_text": old}]}, store=store))["success"]
+        assert json.loads(handler(audited_args({"target": "user", "operations": [{"action": "remove", "old_text": old}]}), store=store))["success"]
     assert store.user_entries == []
 
 
@@ -117,9 +102,9 @@ def test_one_item_add_that_overflows_returns_the_live_entries_like_the_legacy_ad
     monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
     store = MemoryStore(memory_char_limit=60, user_char_limit=300)
     store.load_from_disk()
-    handler = _governed_handler()
+    handler = registry.get_entry("memory").handler
     store.add("memory", "written by another session after load")
-    result = json.loads(handler({"target": "memory", "operations": [{"action": "add", "content": "x" * 40}]}, store=store))
+    result = json.loads(handler(audited_args({"target": "memory", "operations": [{"action": "add", "content": "x" * 40}]}), store=store))
     assert result["success"] is False
     assert result["current_entries"] == ["written by another session after load"]
     assert store.memory_entries == ["written by another session after load"]
@@ -133,10 +118,10 @@ def test_one_item_remove_or_duplicate_add_works_on_a_store_already_over_a_lowere
     (tmp_path / "MEMORY.md").write_text("\n§\n".join(facts), encoding="utf-8")
     store = MemoryStore(memory_char_limit=100, user_char_limit=300)  # cap lowered below the store
     store.load_from_disk()
-    handler = _governed_handler()
-    dup = json.loads(handler({"target": "memory", "operations": [{"action": "add", "content": facts[1]}]}, store=store))
+    handler = registry.get_entry("memory").handler
+    dup = json.loads(handler(audited_args({"target": "memory", "operations": [{"action": "add", "content": facts[1]}]}), store=store))
     assert dup["success"] is True
-    gone = json.loads(handler({"target": "memory", "operations": [{"action": "remove", "old_text": "c" * 50}]}, store=store))
+    gone = json.loads(handler(audited_args({"target": "memory", "operations": [{"action": "remove", "old_text": "c" * 50}]}), store=store))
     assert gone["success"] is True
     assert store.memory_entries == facts[:2]
 
@@ -153,10 +138,7 @@ def test_background_review_one_item_remove_of_the_last_entry_is_staged_not_appli
     store.add("user", "Name: Alice")
     token = set_current_write_origin("background_review")
     try:
-        result = json.loads(memory_tool(target="user", operations=[{
-            "action": "remove", "old_text": "Alice", "deletion_type": "safe",
-            "reason": "Exercise background staging", "evidence": "Verified test fixture",
-        }], store=store))
+        result = json.loads(memory_tool(target="user", **audited_args({"operations": [{"action": "remove", "old_text": "Alice"}]}), store=store))
     finally:
         reset_current_write_origin(token)
     assert result["staged"] is True

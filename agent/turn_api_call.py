@@ -8,7 +8,6 @@ redirect ``_model_request_active`` bracket and the response-vs-redirect crossing
 
 from __future__ import annotations
 
-import copy
 from contextlib import nullcontext
 from dataclasses import dataclass
 import logging
@@ -16,10 +15,13 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.error_classifier import FailoverReason
+from agent.interrupt_control import note_model_dispatch
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
+from agent.stream_diag import bind_turn_trace
 from agent.turn_failure_copy import site_copy, stamp_failure
+from agent.turn_usage import flush_pending_moa_usage, record_response_usage
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -70,20 +72,33 @@ def _should_stream(agent: Any) -> bool:
     return True
 
 
+def _observe_sent_request(agent: Any, api_kwargs: Any, *, untouched: bool) -> None:
+    """The local miss explanation observes the request as it goes to the wire, after execution middleware and
+    transport preflight. ``untouched``: nothing could have changed the built request on the way, so the digests
+    telemetry took of it at build time are reused (the prompt is hashed once)."""
+    from agent.prompt_cache_lifecycle.miss import observe_request as observe_cache_miss_request
+
+    observe_cache_miss_request(agent, api_kwargs, untouched=untouched)
+
+
 def perform_api_call(
     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
     api_call_count: Any, api_request_id: Any, effective_task_id: Any, turn_id: Any,
-    interrupted: Any, messages: Any, current_turn_user_idx: Any,
-    _physical_request_capture: Any,
+    interrupted: Any, messages: Any = None,
+    _physical_request_capture: Any = None,
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
-    from fork_features.request_fork.manual import remember_manual_request
+    from fork_features.request_fork import compression_request_fork_enabled
+    from fork_features.request_fork.wire import capture_wire, observe_attempt, retain_for_manual
 
-    remember_manual_request(agent, None, [])
-    if isinstance(_physical_request_capture, dict):
-        _physical_request_capture.clear()
+    capture = _physical_request_capture if _physical_request_capture is not None else {}
+    capture.clear()
+    capture_enabled = compression_request_fork_enabled(agent)
+
+    def _observe(body):
+        capture_wire(agent, body, capture)
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
@@ -91,84 +106,50 @@ def perform_api_call(
             interrupted=interrupted,
         )
 
+    # Read here: the wires stamp their first output (``note_first_output``) on worker threads.
+    agent._api_turn_trace = bind_turn_trace(agent)  # None for a child conversation
+
     def _stop_spinner():
         nonlocal thinking_spinner
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
     _use_streaming = _should_stream(agent)
 
-    def _capture_physical_request(physical_api_kwargs):
-        """Keep the exact post-middleware provider request for overflow recovery."""
-        try:
-            from agent.conversation_loop import _canonicalize_api_tool_calls
-            from fork_features.request_fork.prepared_request import build_adopt_rematerializer
-            from fork_features.request_fork import freeze_request_for_compression
-
-            frozen = freeze_request_for_compression(
-                agent, physical_api_kwargs, fidelity="failed_wire"
-            )
-            rematerializer = build_adopt_rematerializer(
-                agent,
-                prepared_request=frozen,
-                original_messages=messages,
-                current_turn_user_idx=current_turn_user_idx,
-                canonicalize_tool_calls=_canonicalize_api_tool_calls,
-            )
-            _physical_request_capture.clear()
-            _physical_request_capture.update(
-                api_kwargs=copy.deepcopy(physical_api_kwargs),
-                request_fork=frozen,
-                request_fork_rematerializer=rematerializer,
-            )
-            remember_manual_request(agent, frozen, messages)
-        except Exception:
-            _physical_request_capture.clear()
-            logger.warning(
-                "Physical request Fork capture failed; continuing provider call",
-                exc_info=True,
-            )
-
     def _perform_api_call(next_api_kwargs):
+        from hermes_cli.middleware import llm_execution_middleware_active
+
+        untouched = agent.api_mode != "codex_responses" and not llm_execution_middleware_active()
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
+            from fork_features.prompt_cache_routing import reconcile_codex_wire_routing
 
             next_api_kwargs = agent._get_transport().preflight_kwargs(
-                next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
+                reconcile_codex_wire_routing(agent, next_api_kwargs),
+                allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
+        _observe_sent_request(agent, next_api_kwargs, untouched=untouched)
         if _use_streaming:
-            if agent.api_mode == "codex_responses":
+            with (observe_attempt(agent, _observe) if capture_enabled else nullcontext()):
                 return agent._interruptible_streaming_api_call(
-                    next_api_kwargs,
-                    on_first_delta=_stop_spinner,
-                    on_physical_request=_capture_physical_request,
+                    next_api_kwargs, on_first_delta=_stop_spinner
                 )
-            return agent._interruptible_streaming_api_call(
-                next_api_kwargs, on_first_delta=_stop_spinner,
-                on_physical_request=_capture_physical_request,
-            )
         from agent import relay_llm
 
-        def _call_physical_provider(physical_api_kwargs):
-            _capture_physical_request(physical_api_kwargs)
-            return agent._interruptible_api_call(physical_api_kwargs)
+        def _send(body):
+            with (observe_attempt(agent, _observe) if capture_enabled else nullcontext()):
+                return agent._interruptible_api_call(body)
 
         return relay_llm.execute(
             next_api_kwargs,
-            _call_physical_provider,
+            _send,
             session_id=str(agent.session_id or ""),
             name=str(agent.provider or "provider"),
             model_name=str(agent.model or ""),
             metadata={
                 "api_mode": agent.api_mode,
                 "api_request_id": api_request_id,
-                "call_role": (
-                    "delegated"
-                    if getattr(agent, "is_subagent", False)
-                    else "fallback"
-                    if int(getattr(agent, "_fallback_index", 0) or 0) > 0
-                    else "primary"
-                ),
+                "call_role": relay_llm.model_call_role(agent),
                 "retry_count": retry_count,
             },
             defer_logical_completion=True,
@@ -184,6 +165,9 @@ def perform_api_call(
     with _bracket:
         if _model_request_active is not None:
             _model_request_active.set()
+        # Past here the request may reach the provider: no steer row it carries can be handed back.
+        note_model_dispatch(agent)
+    _call_start = time.monotonic()
     try:
         response = run_llm_execution_middleware(
             api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
@@ -193,6 +177,8 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
     finally:
+        if capture_enabled or getattr(agent, "_continuity_manual_request", None) is not None:
+            retain_for_manual(agent, capture, messages or [])
         with _bracket:
             if _model_request_active is not None:
                 _model_request_active.clear()
@@ -201,9 +187,21 @@ def perform_api_call(
                 else agent._has_pending_redirect()
             )
     if _redirect_crossed_response:
-        # Response and redirect can cross threads: discard the now-stale
-        # response and rebuild from the correction rather than lose it.
+        # Response and redirect can cross threads: stop the spinner first, then book the
+        # completed attempt in the session ledger (without mutating context) before
+        # discarding it; billing failures must never drop the pending redirect.
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
+        if response is not None:
+            from agent.interrupt_control import note_model_response
+            note_model_response(agent)
+            try:
+                record_response_usage(
+                    agent, response, messages=[], api_call_count=api_call_count,
+                    api_duration=time.monotonic() - _call_start,
+                    compression_attempts=0, max_compression_attempts=0, accepted=False,
+                )
+            except Exception:
+                logger.debug("Redirected response usage accounting failed", exc_info=True)
         if agent.clear_interrupt(preserve_redirect=True):
             _retry.restart_with_redirected_messages = True
         else:
@@ -233,6 +231,7 @@ def handle_api_interrupt(
     from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
+    flush_pending_moa_usage(agent, interrupt=True)
     # redirect() cancelled only this request: keep the correction queued, clear the
     # cancellation bit, let the outer loop rebuild. Never materialize incomplete
     # signed/encrypted reasoning items.
@@ -253,11 +252,12 @@ def handle_api_interrupt(
         # The interrupted row is replayed next turn; looped bytes there re-seed the loop
         # (#112764). Same hidden shape as the redirect placeholder: nothing visible in the
         # transcript, a neutral api_content so the pre-call sanitizer does not re-heal it.
-        append_message(messages, hidden_interrupt_placeholder_row())
+        append_message(messages, {**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"})
         final_response = REPETITION_LOOP_INTERRUPTED
     elif _partial:
         append_message(messages, {
-            "role": "assistant", "content": _partial, "display_metadata": {"interrupted": True},
+            "role": "assistant", "content": _partial, "finish_reason": "interrupted",
+            "display_metadata": {"interrupted": True},
         })
         final_response = _partial
     else:
@@ -302,27 +302,34 @@ def nous_rate_limit_guard(
             pass
         try:
             from agent.nous_rate_guard import (
-                nous_rate_limit_remaining, format_remaining as _fmt_nous_remaining
+                active_nous_cooldown, format_remaining as _fmt_nous_remaining
             )
             from hermes_cli import anon_auth
             _anonymous = anon_auth.is_anonymous_agent(agent)
-            _nous_remaining = nous_rate_limit_remaining(anonymous=_anonymous)
-            if _nous_remaining is not None and _nous_remaining > 0:
+            cooldown = active_nous_cooldown(anonymous=_anonymous)
+            if cooldown is not None:
+                _nous_remaining = cooldown.reset_at - time.time()
                 reset = _fmt_nous_remaining(_nous_remaining)
-                if _anonymous:
-                    _nous_msg = anon_auth.FREE_TIER_RATE_LIMIT_CHAT.format(
-                        reset=anon_auth.friendly_wait(_nous_remaining))
+                if _anonymous and cooldown.trial_used:  # never refills: the sign-in card, no Retry
+                    _nous_msg = anon_auth.welcome_refusal_copy({"reason": "free_trial_used"}, in_chat=True)
+                    _free_tier = {"kind": "refused", "message": anon_auth.FREE_TRIAL_USED_COPY}
+                elif _anonymous:
+                    _nous_msg = anon_auth.free_tier_rate_limit_chat()
+                    _free_tier = {"kind": "rate_limited", "message": anon_auth.FREE_TIER_RATE_LIMIT_CARD}
                 else:
                     _nous_msg = f"Your Nous account has hit its rate limit; it resets in {reset}."
                 agent._buffer_vprint(f"⏳ {_nous_msg} Trying fallback...")
                 agent._buffer_diagnostic_status(f"⏳ {_nous_msg}")
                 if agent._try_activate_fallback():
+                    logger.warning("%sNous rate limit recorded (resets in %s) — switched to fallback", agent.log_prefix, reset)
                     active_system_prompt = _arm_fallback_restart(
                         agent, api_messages, active_system_prompt, _retry)
                     retry_count = 0
                     compression_attempts = 0
                     return _verdict("break")
                 # No fallback — surface the buffered rate-limit context that led here.
+                from agent.interrupt_control import take_back_undispatched_steers
+                take_back_undispatched_steers(agent, messages)
                 agent._flush_status_buffer()
                 agent._persist_session(messages, conversation_history)
                 # The free tier's sentence already says what to do (wait, or sign in); the
@@ -336,8 +343,7 @@ def nous_rate_limit_guard(
                     "failed": True,
                     "error": _nous_msg,
                     # The free tier's card body and its sign-in door (agent/error_surface.py).
-                    **({"free_tier": {"kind": "rate_limited", "message": anon_auth.FREE_TIER_RATE_LIMIT_CARD.format(
-                        reset=anon_auth.friendly_wait(_nous_remaining))}} if _anonymous else {}),
+                    **({"free_tier": _free_tier} if _anonymous else cooldown.free_plan_fields(agent)),
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop

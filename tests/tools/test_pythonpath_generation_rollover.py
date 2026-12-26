@@ -15,7 +15,7 @@ from tests.tools._child_env_fixtures import child_env
 @pytest.fixture
 def activated_pm(child_env, monkeypatch):
     from pm import environments as runtime
-    from tools.environments import local
+    from terminal_backends import local
 
     repo = Path(__file__).resolve().parents[2]
     state = runtime.install_state_dir(repo)
@@ -46,7 +46,7 @@ def activated_pm(child_env, monkeypatch):
 
 
 def test_child_import_survives_generation_switch(activated_pm, child_env, monkeypatch):
-    from tools.environments import local
+    from terminal_backends import local
 
     _, old_site, _, _ = activated_pm
     user_lib = child_env / "user-library"
@@ -83,7 +83,7 @@ def test_execute_code_own_interpreter_keeps_its_boot_dependencies(activated_pm, 
 @pytest.mark.parametrize("selection", ["unchanged", "updated", "record-removed"])
 def test_generation_cleanup_preserves_user_path_literals(activated_pm, child_env, monkeypatch, builder, selection):
     from pm import environments as runtime
-    from tools.environments import local
+    from terminal_backends import local
 
     repo, old_site, new_site, select = activated_pm
     if selection == "unchanged":
@@ -107,7 +107,7 @@ def test_generation_cleanup_preserves_user_path_literals(activated_pm, child_env
 
 
 def test_cleanup_cache_survives_update_after_first_spawn(activated_pm, monkeypatch):
-    from tools.environments import local
+    from terminal_backends import local
 
     _, old_site, new_site, select = activated_pm
     old = old_site.parents[2] if os.name != "nt" else old_site.parents[1]

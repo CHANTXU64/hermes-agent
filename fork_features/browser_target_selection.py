@@ -5,13 +5,30 @@ registry or daemon-generation mechanism is required for this policy.
 """
 from __future__ import annotations
 
+from textwrap import indent
 
-def prepare_browser_code(code: str, tab_id: str | None = None) -> str:
+
+def prepare_browser_code(code: str, tab_id: str | None = None, *, autospawn: bool = False) -> str:
     """Build the code sent to the official harness, not a separate executor."""
     if tab_id is None:
-        return (
+        listing = (
             "import json as _hermes_json\n"
             "print(_hermes_json.dumps({'selection_required': True, 'tabs': list_tabs()}, ensure_ascii=False))\n"
+        )
+        if not autospawn:
+            return listing
+        # Only this harness process knows which daemon it selected. Keep the
+        # payload inert (even its syntax) until that daemon confirms cloud.
+        return (
+            "try:\n"
+            "    from browser_harness import admin as _hermes_admin\n"
+            "    _hermes_cloud = _hermes_admin.daemon_browser_kind() == 'cloud'\n"
+            "except Exception:\n"
+            "    _hermes_cloud = False\n"
+            "if _hermes_cloud:\n"
+            f"    exec({code!r}, globals())\n"
+            "else:\n"
+            + indent(listing, "    ")
         )
     if not isinstance(tab_id, str) or not tab_id.strip():
         raise ValueError("tab_id must be an exact targetId from the tab list, or 'new'.")

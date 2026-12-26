@@ -52,5 +52,3 @@ class TestControlInterruptMessages:
     def test_stop_requested_is_not_treated_as_pending_user_message(self):
         result = _extract_pending_text(True, None, "Stop requested")
         assert result is None
-
-

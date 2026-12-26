@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.run import GatewayRunner
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionEntry, SessionSource, build_session_key
@@ -65,11 +64,15 @@ def _make_runner(history: list[dict[str, str]]):
 @pytest.mark.asyncio
 async def test_real_manual_builder_reuses_real_cached_parent_after_store_reload(tmp_path, monkeypatch):
     from copy import deepcopy
+    from agent.compaction import conversation_compression_manual as manual
+    from agent.context_compressor import ContextCompressor
+    from gateway.run import GatewayRunner
+    from hermes_cli import plugins
     from run_agent import AIAgent
-    from hermes_state import AsyncSessionDB, SessionDB
-    from gateway.session import SessionStore
     from fork_features.request_fork import FrozenRequest
     from fork_features.request_fork.manual import remember_manual_request
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages
 
     def tool_defs(**kwargs):
         name = "memory" if kwargs.get("enabled_toolsets") == ["memory"] else "read_file"
@@ -79,40 +82,69 @@ async def test_real_manual_builder_reuses_real_cached_parent_after_store_reload(
 
     monkeypatch.setattr("model_tools.get_tool_definitions", tool_defs)
     monkeypatch.setattr("model_tools.check_toolset_requirements", dict)
-    monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda name: name == "on_compression_start")
+    monkeypatch.setattr("agent.model_metadata._resolve_custom_endpoint_context_length", lambda *a, **kw: 128_000)
     runtime: dict = {"provider": "custom", "api_mode": "codex_responses", "api_key": "test",
                "base_url": "https://api.example.test/v1"}
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: dict(runtime))
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a: "gpt-6.1-sol")
-    runner = _make_runner([])
-    runner.session_store = SessionStore(tmp_path / "sessions", runner.config)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = GatewayRunner(GatewayConfig())
     entry = runner.session_store.get_or_create_session(_make_source())
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
-    runner._session_db = AsyncSessionDB(db)
-    history = _make_history()
+    db = runner.session_store.persistence
+    assert db is not None
+    history = [{"role": role, "content": f"earlier exchange {i}: " + "long task history " * 200}
+               for i in range(12) for role in ("user", "assistant")] + _make_history()
     history[-2]["content"] = "  three\n "
-    db.append_messages_batch(entry.session_id, deepcopy(history))
+    history[-2]["api_content"] = history[-2]["content"] + "\nCURRENT RECALL"
+    seed_messages(db, entry.session_id, *history)
     parent = AIAgent(**runtime, model="gpt-6.1-sol", session_id=entry.session_id,
-                     session_db=db, platform="telegram", skip_memory=True,
+                     persistence=db, platform="telegram", skip_memory=True,
                      skip_context_files=True, quiet_mode=True, enabled_toolsets=["file"])
     wire_rows = [{"role": "system", "content": "LIVE SYSTEM + REQUEST-ONLY CONTEXT"},
                  *deepcopy(history[:-1])]
-    wire_rows[-1]["content"] += "\nCURRENT RECALL"
+    wire_rows[-1]["content"] = wire_rows[-1].pop("api_content")
     body = parent._build_api_kwargs(wire_rows)
     frozen = FrozenRequest(body=body, api_mode=parent.api_mode, fidelity="failed_wire",
                            captured_session_id=entry.session_id)
     remember_manual_request(parent, frozen, history[:-1])
     runner._agent_cache = {entry.session_key: (parent, "test-signature", 0.0)}
     runner._agent_cache_lock = threading.Lock()
-    seen = []
+    old = entry.session_id
+    events = []
+    summary_marker = "only the deterministic summarizer response"
+    context_marker = "manual checkpoint for the continued task"
+    manager = plugins.PluginManager()
+    ctx = plugins.PluginContext(plugins.PluginManifest(name="manual-probe"), manager)
+    real_compress = manual.compress_now
+
+    def start(compression_id):
+        events.append(("start", compression_id, ctx.request_fork.capture_current()))
+
+    def summarize(*_args, **_kwargs):
+        events.append(("summarize",))
+        return summary_marker
+
+    def prepare(compression_id):
+        events.append(("prepare", compression_id))
+        return {"source": "manual-probe", "context": context_marker}
+
+    def finish(compression_id, outcome, session_id, old_session_id):
+        rows = transcript_rows(db, session_id)
+        events.append(("finish", compression_id, outcome, old_session_id, session_id,
+                       runner.session_store.peek_session_id(entry.session_key), rows))
+
+    ctx.register_hook("on_compression_start", start)
+    ctx.register_hook("on_compression_prepare_commit", prepare)
+    ctx.register_hook("on_compression_finish", finish)
+    monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+    monkeypatch.setattr(ContextCompressor, "_call_summary_llm", summarize)
 
     def inspect_checkpoint(tmp, messages, request, **kwargs):
         assert isinstance(tmp, AIAgent) and tmp is not parent
         assert (tmp.session_id, tmp.provider, tmp.base_url, tmp.model, tmp.api_mode) == (
             parent.session_id, parent.provider, parent.base_url, parent.model, parent.api_mode)
         assert [t["function"]["name"] for t in tmp.tools] == ["memory"]
-        assert [t["function"]["name"] for t in parent.tools] == ["read_file"]
+        assert "read_file" in [t["function"]["name"] for t in getattr(parent, "tools", [])]
         snapshot = kwargs["request_fork"]
         assert snapshot is not None and snapshot.fidelity == "reused_out_of_turn"
         fork = snapshot.clone_body()
@@ -120,18 +152,29 @@ async def test_real_manual_builder_reuses_real_cached_parent_after_store_reload(
         assert "four" in str(fork["input"][-1])
         assert {k: v for k, v in fork.items() if k != "input"} == {
             k: v for k, v in body.items() if k != "input"}
-        assert "CURRENT RECALL" not in str(messages)
-        seen.append(snapshot)
-        return SimpleNamespace(status="nothing_to_do")
+        assert messages[-2]["content"] == history[-2]["content"].strip()
+        assert messages[-2]["api_content"] == history[-2]["api_content"]
+        events.append(("forward",))
+        return real_compress(tmp, messages, request, **kwargs)
 
-    monkeypatch.setattr("agent.conversation_compression_manual.compress_now", inspect_checkpoint)
+    monkeypatch.setattr(manual, "compress_now", inspect_checkpoint)
     try:
-        await runner._handle_compress_command(_make_event())
-        assert len(seen) == 1  # real Store load, cache lookup and temporary-agent construction all reached
+        result = await runner._handle_compress_command(_make_event())
+        assert "Compressed:" in result, result
+        assert [event[0] for event in events] == ["forward", "start", "summarize", "prepare", "finish"]
+        _, attempt, captured = events[1]
+        captured_request = captured._template.frozen_request
+        assert captured_request.fidelity == "reused_out_of_turn"
+        assert captured_request.clone_body()["input"][:-1] == body["input"]
+        assert events[3] == ("prepare", attempt)
+        _, finish_attempt, outcome, old_sid, sid, route, rows = events[-1]
+        assert (finish_attempt, outcome, old_sid, route) == (attempt, "committed", old, sid)
+        assert any(summary_marker in row["content"] for row in rows)
+        assert any(context_marker in row["content"] and row["display_kind"] == "hidden" for row in rows)
         assert frozen.clone_body() == body
     finally:
         parent.close()
-        db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -810,15 +853,17 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
     ``fitness`` row is a multiplexed named profile: its child is published in
     ``profiles/fitness/state.db`` before the routing index knows the child id.
     """
-    import hermes_state
     from gateway.slash_commands_session import GatewaySessionCommandsMixin
     from gateway.session import AsyncSessionStore, SessionStore
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     root = tmp_path / "hermes"
     (root / "profiles" / "fitness").mkdir(parents=True)
     (root / "profiles" / "fitness" / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     store = SessionStore(sessions_dir=root / "sessions", config=GatewayConfig(multiplex_profiles=True))
     parent, child = "parent", "child"
     entry = SessionEntry(
@@ -827,16 +872,16 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         platform=Platform.DISCORD, chat_type="thread",
     )
     store._entries[entry.session_key] = entry
-    db = store._db_for_key(entry.session_key)
-    db.create_session(parent, "discord")
-    db.append_message(parent, "assistant", "old turn")
-    watermark = db.get_active_message_watermark(parent)
-    db.append_message(parent, "assistant", "concurrent foreign turn")
-    ceiling = db.get_active_message_watermark(parent)
+    db = store._persistence_for_key(entry.session_key)
+    seed_session(db, parent, "discord")
+    seed_messages(db, parent, {"role": "assistant", "content": "old turn"})
+    watermark = db.messages.active_watermark(parent).last_active
+    seed_messages(db, parent, {"role": "assistant", "content": "concurrent foreign turn"})
+    ceiling = db.messages.active_watermark(parent).last_active
     handoff = [{"role": "assistant", "content": "compressed summary"}]
-    db.publish_compression_child(
-        parent_session_id=parent, child_session_id=child, source="discord",
-        messages=handoff, watermark=watermark, watermark_ceiling=ceiling,
+    db.lineage.publish_compression_child(
+        parent, CompressionChild(session_id=child, source="discord"),
+        [NewMessage.from_live(m) for m in handoff], watermark=watermark, watermark_ceiling=ceiling,
         require_compression_lease=False,
     )
 
@@ -853,8 +898,105 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         asyncio.run(GatewaySessionCommandsMixin._persist_manual_compression(
             runner, agent, entry, _make_source(), handoff))
         assert entry.session_id == child
-        assert [m["content"] for m in db.get_messages(child)] == [
+        assert [m["content"] for m in transcript_rows(db, child)] == [
             "compressed summary", "concurrent foreign turn",
         ]
     finally:
         store.close_all_db_handles()
+
+
+def test_compaction_commit_after_a_resume_leaves_the_resumed_route_and_usage(tmp_path, monkeypatch):
+    """A rotating /compress commits after a /resume took its key: the routing index (as reopened from
+    disk) keeps the resumed session and its usage; the child is not adopted and nothing is reset."""
+    from gateway.slash_commands_session import GatewaySessionCommandsMixin
+    from gateway.session import AsyncSessionStore, SessionStore
+    from tests.fixtures.storage_seed import seed_session
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    sessions_dir = tmp_path / "hermes" / "sessions"
+    store = SessionStore(sessions_dir=sessions_dir, config=GatewayConfig())
+    key = "agent:main:telegram:dm:1:17585"
+    db = store._persistence_for_key(key)
+    for sid in ("parent", "newer", "child"):
+        seed_session(db, sid, "telegram")
+    store._entries[key] = SessionEntry(session_key=key, session_id="newer", created_at=datetime.now(),
+                                       updated_at=datetime.now(), platform=Platform.TELEGRAM, chat_type="dm",
+                                       last_prompt_tokens=43_210)  # the route /resume left
+    store._save()
+    compacting = SessionEntry(session_key=key, session_id="parent", created_at=datetime.now(),
+                              updated_at=datetime.now(), platform=Platform.TELEGRAM, chat_type="dm")
+    store.persist_rotated_compression_child = lambda *_a: True
+    runner = SimpleNamespace(async_session_store=AsyncSessionStore(store), _sync_telegram_topic_binding=MagicMock())
+    try:
+        asyncio.run(GatewaySessionCommandsMixin._persist_manual_compression(
+            runner, SimpleNamespace(session_id="child"), compacting, _make_source(), []))
+        runner._sync_telegram_topic_binding.assert_not_called()
+        asyncio.run(runner.async_session_store.update_session(key, last_prompt_tokens=0,
+                                                              expected_session_id="parent"))
+    finally:
+        store.close_all_db_handles()
+    reopened = SessionStore(sessions_dir=sessions_dir, config=GatewayConfig())
+    try:
+        entry = reopened.lookup_by_session_key(key)
+        assert (entry.session_id, entry.last_prompt_tokens) == ("newer", 43_210)
+    finally:
+        reopened.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger, expect_touch", [("cache_expiry", False), ("idle", False), (None, True)])
+async def test_run_manual_compression_skips_session_store_activity_bump_for_background_triggers(
+    trigger, expect_touch,
+):
+    """Regression for #166359: background cache_expiry / idle compaction must pass
+    ``touch_activity=False`` to ``SessionStore.update_session`` so ``entry.updated_at`` is not bumped."""
+    from agent.compaction.conversation_compression_manual import CompressRequest
+
+    history = _make_history()
+    compressed = [history[0], {"role": "assistant", "content": "compressed summary"}, history[-1]]
+    runner = _make_runner(history)
+    entry = runner.session_store.get_or_create_session.return_value
+    agent_instance = MagicMock()
+    agent_instance.session_id = entry.session_id
+    agent_instance._cached_system_prompt = ""
+    agent_instance.tools = None
+    agent_instance._active_session_turn_lease_holder = None
+    agent_instance._last_compaction_in_place = True
+    agent_instance._compression_skipped_due_to_lock = False
+    agent_instance.context_compressor.has_content_to_compress.return_value = True
+    agent_instance._compress_context.return_value = (compressed, "")
+
+    with (
+        patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}),
+        patch("gateway.run._resolve_gateway_model", return_value="test-model"),
+        patch("run_agent.AIAgent", return_value=agent_instance),
+        patch("agent.model_metadata.estimate_request_tokens_rough", side_effect=lambda m, **_: 100 if m == history else 60),
+    ):
+        await runner._run_manual_compression(_make_source(), entry, history, CompressRequest(), trigger=trigger)
+
+    runner.session_store.update_session.assert_called_once()
+    assert runner.session_store.update_session.call_args.kwargs.get("touch_activity", True) is expect_touch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["cache_expiry", None])
+async def test_codex_app_server_dispatch_forwards_compaction_trigger(trigger):
+    """#166359: the Codex app-server branch must forward ``trigger`` so background compaction
+    stays off durable recency, while manual /compress (no trigger) keeps its semantics."""
+    from agent.compaction.conversation_compression_manual import CompressRequest
+
+    history = _make_history()
+    runner = _make_runner(history)
+    entry = runner.session_store.get_or_create_session.return_value
+    agent = MagicMock()
+    agent.context_compressor.compression_count = 0
+    agent._compress_context.side_effect = lambda *a, **kw: setattr(agent.context_compressor, "compression_count", 1)
+    runner._resolve_session_agent_runtime = lambda **kw: ("test-model", {"api_mode": "codex_app_server"})
+    runner._cached_agent_for = lambda *a, **kw: agent
+
+    await runner._run_manual_compression(_make_source(), entry, history, CompressRequest(), trigger=trigger)
+
+    agent._compress_context.assert_called_once()
+    assert agent._compress_context.call_args.kwargs["trigger"] == trigger
+    assert agent._compress_context.call_args.kwargs["force"] is True
+

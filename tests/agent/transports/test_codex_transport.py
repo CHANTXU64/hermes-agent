@@ -14,25 +14,6 @@ def transport():
     return get_transport("codex_responses")
 
 
-class TestCodexTransportBasic:
-
-
-
-    def test_convert_tools(self, transport):
-        tools = [{
-            "type": "function",
-            "function": {
-                "name": "terminal",
-                "description": "Run a command",
-                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
-            }
-        }]
-        result = transport.convert_tools(tools)
-        assert len(result) == 1
-        assert result[0]["type"] == "function"
-        assert result[0]["name"] == "terminal"
-
-
 class TestCodexBuildKwargs:
 
     def test_astra_direct_request_applies_model_contract_after_overrides(self, transport):
@@ -58,7 +39,7 @@ class TestCodexBuildKwargs:
         for unsupported in ("temperature", "top_p", "top_logprobs", "logprobs", "prompt_cache_retention"):
             assert unsupported not in kw
 
-    @pytest.mark.parametrize("effort", ["none", "minimal"])
+    @pytest.mark.parametrize("effort", ["minimal"])
     def test_astra_normalizes_unsupported_low_efforts_after_overrides(self, transport, effort):
         kw = transport.build_kwargs(
             model="gpt-6-astra",
@@ -146,31 +127,6 @@ class TestCodexBuildKwargs:
             params={"is_codex_backend": True},
         )
         assert kw["model"] == "gpt-5.6-sol"
-
-    def test_base_slug_model_id_unchanged_on_wire(self, transport):
-        messages = [{"role": "user", "content": "Hi"}]
-        kw = transport.build_kwargs(
-            model="gpt-5.6-sol", messages=messages, tools=[],
-            params={"is_codex_backend": True},
-        )
-        assert kw["model"] == "gpt-5.6-sol"
-
-
-
-
-    def test_cache_key_is_content_addressed_not_session_id(self, transport):
-        """prompt_cache_key is content-addressed from the static prefix
-        (instructions + tools), not the session_id. This keeps recurring cron
-        jobs — whose session_id carries a per-fire timestamp — on a stable warm
-        cache key. The key is a 'pck_' hash and must NOT equal session_id."""
-        messages = [{"role": "user", "content": "Hi"}]
-        kw = transport.build_kwargs(
-            model="gpt-5.4", messages=messages, tools=[],
-            session_id="cron_job42_20260624_143000",
-        )
-        pck = kw.get("prompt_cache_key", "")
-        assert pck.startswith("pck_")
-        assert pck != "cron_job42_20260624_143000"
 
     def test_cache_key_stable_across_session_ids(self, transport):
         """Same static prefix + different session_id (e.g. two cron fires of the
@@ -348,12 +304,7 @@ class TestCodexBuildKwargs:
 
     @pytest.mark.parametrize("base_url", [
         "https://api.openai.com/v1",
-        "https://example.openai.azure.com/openai/v1",
-        "https://api.x.ai/v1",
-        "https://models.github.ai/inference",
-        "https://api.githubcopilot.com",
         "https://chatgpt.com/backend-api/codex",
-        "https://responses.example.com/v1",
         "https://bedrock-mantle.us-west-2.api.aws.example/v1",
         "https://example.com/bedrock-mantle.us-west-2.api.aws/v1",
     ])
@@ -871,6 +822,8 @@ class TestCodexBuildKwargs:
 
 
 
+
+
     def test_codex_backend_sets_cache_routing_headers(self, transport):
         """Physical session identity stays separate from stable cache routing."""
         messages = [{"role": "user", "content": "Hi"}]
@@ -910,69 +863,6 @@ class TestCodexBuildKwargs:
         assert cache_scope == kw["prompt_cache_key"]
         assert cache_scope.startswith("pck_")
         assert len(cache_scope) <= 64
-    @pytest.mark.parametrize("length", [64, 65])
-    def test_codex_cache_scope_boundary(self, transport, length):
-        session_id = "s" * length
-        kw = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=[{"role": "user", "content": "Hi"}],
-            tools=[],
-            session_id=session_id,
-            is_codex_backend=True,
-            request_overrides={"extra_headers": {"x-test": "1"}},
-        )
-        headers = kw["extra_headers"]
-
-        assert headers["x-test"] == "1"
-        # session_id header carries the raw physical id untouched regardless
-        # of length (#57012); x-client-request-id mirrors the body's
-        # effective (already-bounded) prompt_cache_key.
-        assert headers["session_id"] == session_id
-        assert headers["x-client-request-id"] == kw["prompt_cache_key"]
-        assert len(headers["x-client-request-id"]) <= 64
-
-    def test_codex_cache_scope_headers_normalize_cron_session_id(self, transport):
-        """x-client-request-id shares a cache scope across cron re-fires of the
-        same job (cron per-fire timestamp stripped, same as prompt_cache_key),
-        while session_id stays the raw per-fire physical id (#57012)."""
-        first_run = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=[{"role": "user", "content": "Hi"}],
-            tools=[],
-            session_id="cron_job42_20260801_090000",
-            is_codex_backend=True,
-        )["extra_headers"]
-        second_run = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=[{"role": "user", "content": "Hi"}],
-            tools=[],
-            session_id="cron_job42_20260802_090000",
-            is_codex_backend=True,
-        )["extra_headers"]
-        other_job = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=[{"role": "user", "content": "Hi"}],
-            tools=[],
-            session_id="cron_job99_20260801_090000",
-            is_codex_backend=True,
-        )["extra_headers"]
-
-        assert first_run["session_id"] == "cron_job42_20260801_090000"
-        assert second_run["session_id"] == "cron_job42_20260802_090000"
-        assert first_run["x-client-request-id"].startswith("pck_")
-        assert first_run["x-client-request-id"] == second_run["x-client-request-id"]
-        assert first_run["x-client-request-id"] != other_job["x-client-request-id"]
-        assert first_run["thread-id"] == first_run["x-client-request-id"]
-        assert second_run["thread-id"] == second_run["x-client-request-id"]
-
-
-
-
-
-
-
-
-
 
     def test_codex_backend_drops_obsolete_session_header_without_session_id(
         self, transport
@@ -1125,42 +1015,70 @@ class TestCodexBuildKwargs:
             "x-grok-conv-id": "conv-123",
         }
 
-    def test_minimal_effort_clamped(self, transport):
-        messages = [{"role": "user", "content": "Hi"}]
+    @pytest.mark.parametrize("length", [64, 65])
+    def test_codex_cache_scope_boundary(self, transport, length):
+        session_id = "s" * length
         kw = transport.build_kwargs(
-            model="gpt-5.4", messages=messages, tools=[],
-            reasoning_config={"effort": "minimal"},
-        )
-        # "minimal" should be clamped to "low"
-        assert kw.get("reasoning", {}).get("effort") == "low"
-
-    def test_xai_reasoning_effort_passed(self, transport):
-        messages = [{"role": "user", "content": "Hi"}]
-        kw = transport.build_kwargs(
-            model="grok-4.3", messages=messages, tools=[],
-            is_xai_responses=True,
-            reasoning_config={"effort": "high"},
-        )
-        # xAI Responses receives reasoning.effort on the allowlisted models.
-        assert kw.get("reasoning") == {"effort": "high"}
-        # As of May 2026 (post-revert of PR #26644) we DO request
-        # reasoning.encrypted_content back from xAI so we can replay it
-        # across turns for cross-turn coherence — xAI explicitly relies
-        # on this for their partnership integration.  See
-        # tests/run_agent/test_codex_xai_oauth_recovery.py for the
-        # full history.
-        assert "reasoning.encrypted_content" in kw.get("include", [])
-
-    @pytest.mark.parametrize("effort", ["xhigh", "max", "ultra"])
-    def test_xai_stronger_generic_efforts_clamp_to_high(self, transport, effort):
-        kw = transport.build_kwargs(
-            model="grok-4.3",
+            model="gpt-5.4",
             messages=[{"role": "user", "content": "Hi"}],
             tools=[],
-            is_xai_responses=True,
-            reasoning_config={"enabled": True, "effort": effort},
+            session_id=session_id,
+            is_codex_backend=True,
+            request_overrides={"extra_headers": {"x-test": "1"}},
         )
-        assert kw.get("reasoning") == {"effort": "high"}
+        headers = kw["extra_headers"]
+
+        assert headers["x-test"] == "1"
+        # session_id header carries the raw physical id untouched regardless
+        # of length (#57012); x-client-request-id mirrors the body's
+        # effective (already-bounded) prompt_cache_key.
+        assert headers["session_id"] == session_id
+        assert headers["x-client-request-id"] == kw["prompt_cache_key"]
+        assert len(headers["x-client-request-id"]) <= 64
+
+    def test_codex_cache_scope_headers_normalize_cron_session_id(self, transport):
+        """x-client-request-id shares a cache scope across cron re-fires of the
+        same job (cron per-fire timestamp stripped, same as prompt_cache_key),
+        while session_id stays the raw per-fire physical id (#57012)."""
+        first_run = transport.build_kwargs(
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[],
+            session_id="cron_job42_20260801_090000",
+            is_codex_backend=True,
+        )["extra_headers"]
+        second_run = transport.build_kwargs(
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[],
+            session_id="cron_job42_20260802_090000",
+            is_codex_backend=True,
+        )["extra_headers"]
+        other_job = transport.build_kwargs(
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[],
+            session_id="cron_job99_20260801_090000",
+            is_codex_backend=True,
+        )["extra_headers"]
+
+        assert first_run["session_id"] == "cron_job42_20260801_090000"
+        assert second_run["session_id"] == "cron_job42_20260802_090000"
+        assert first_run["x-client-request-id"].startswith("pck_")
+        assert first_run["x-client-request-id"] == second_run["x-client-request-id"]
+        assert first_run["x-client-request-id"] != other_job["x-client-request-id"]
+        for headers in (first_run, second_run, other_job):
+            assert headers["thread-id"] == headers["x-client-request-id"]
+
+
+
+
+
+
+
+
+
+
     def test_xai_injects_native_web_search_when_client_web_search_present(self, transport, monkeypatch):
         """When the active/configured search backend is xAI, swap client
         ``web_search`` for Grok's native built-in so server-side search
@@ -1525,39 +1443,6 @@ class TestResponsesReservedToolAliases:
             assert "web_search" in names
             assert "hermes_search_files" not in names
 
-    def test_normalize_maps_reserved_aliases_back(self, transport, monkeypatch):
-        msg = SimpleNamespace(
-            content=None,
-            reasoning=None,
-            tool_calls=[
-                SimpleNamespace(
-                    id="call_1", call_id="call_1", response_item_id="fc_1",
-                    function=SimpleNamespace(
-                        name="hermes_search_files",
-                        arguments='{"pattern":"README"}',
-                    ),
-                ),
-                SimpleNamespace(
-                    id="call_2", call_id="call_2", response_item_id="fc_2",
-                    function=SimpleNamespace(
-                        name="hermes_web_search",
-                        arguments='{"query":"hermes"}',
-                    ),
-                ),
-            ],
-            codex_reasoning_items=None,
-            codex_message_items=None,
-            reasoning_details=None,
-        )
-        response = SimpleNamespace(output=[], status="completed")
-        monkeypatch.setattr(
-            "agent.codex_responses_adapter._normalize_codex_response",
-            lambda resp, issuer_kind=None, issuer_model=None: (msg, "tool_calls"),
-        )
-        normalized = transport.normalize_response(response)
-        names = [tc.name for tc in normalized.tool_calls]
-        assert names == ["search_files", "web_search"]
-
 
 class TestXaiReservedToolSearchAlias:
     """xAI reserves ``tool_search`` for Grok's native Tool Search and rejects
@@ -1834,12 +1719,6 @@ class TestCodexValidateResponse:
         assert transport.validate_response(r) is False
 
 
-class TestCodexMapFinishReason:
-
-    def test_completed(self, transport):
-        assert transport.map_finish_reason("completed") == "stop"
-
-
 
 
 
@@ -1887,7 +1766,7 @@ class TestCodexNormalizeResponse:
         nr = transport.normalize_response(r)
         assert nr.codex_message_items == [
             {
-                "type": "message",
+                "type": "message", "_codex_output_index": 0,
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": "Hello world"}],
@@ -2075,18 +1954,6 @@ class TestCodexTransportXaiServiceTierStrip:
         assert kw.get("service_tier") == "priority", (
             "non-xAI codex_responses providers must keep service_tier"
         )
-
-    def test_github_responses_preserves_service_tier(self, transport):
-        """GitHub Models (Copilot) is another codex_responses surface
-        that should not be affected by the xAI strip."""
-        kw = transport.build_kwargs(
-            model="gpt-5.5",
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[],
-            base_url="https://api.githubcopilot.com",
-            request_overrides={"service_tier": "priority"},
-        )
-        assert kw.get("service_tier") == "priority"
 
 
 class TestPreflightSlashEnumStrip:

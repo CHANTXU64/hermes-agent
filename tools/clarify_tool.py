@@ -3,9 +3,10 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Callable, Tuple
+from typing import Callable, Dict, List, Optional
 
+from approval.human_input_hooks import ClarifyQuestion, human_input_request
+from fork_features.clarify_attachment_reply import ClarifyResponsePayload
 from fork_features.clarify_decision_card import apply_decision_card_policy
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
@@ -13,25 +14,10 @@ MAX_QUESTIONS = 5  # independent questions per call
 # Per-choice cap. Surfaces wrap long choice text (newlines kept), so anything longer is rejected here, at the
 # source, instead of a surface silently dropping a choice that ``choices_offered`` still reports as shown.
 MAX_CHOICE_CHARS = 8000
-# Applied to the first choice here (not per-surface) so every adapter renders it identically.
+# Display-only label shared by the interactive surfaces.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
 _SHAPE = "Pass questions=[{question, choices?, multi_select?}]; a single question is a one-entry array."
-
-
-@dataclass(frozen=True)
-class ClarifyResponsePayload:
-    """Canonical clarify response plus separate attachment context."""
-
-    user_response: str
-    response_context: str
-
-
-def _unwrap_clarify_response(raw) -> Tuple[object, Optional[str]]:
-    if isinstance(raw, ClarifyResponsePayload):
-        context = str(raw.response_context or "").strip() or None
-        return raw.user_response, context
-    return raw, None
 
 
 def mark_recommended(choices: list[str]) -> list[str]:
@@ -41,6 +27,15 @@ def mark_recommended(choices: list[str]) -> list[str]:
     if len(choices) < 2 or first != strip_recommended(first):
         return choices
     return [f"{first} {RECOMMENDED_LABEL}"] + list(choices[1:])
+
+
+def display_questions(questions: list[dict]) -> list[dict]:
+    """Decorate a surface copy only; the callback and result keep canonical choices."""
+    return [
+        {**q, "choices": mark_recommended(q["choices"])}
+        if q.get("recommended_index") == 0 and q.get("choices") else q
+        for q in questions
+    ]
 
 
 def strip_recommended(text: str) -> str:
@@ -67,7 +62,7 @@ def _clean_answer(raw, multi: bool):
 
 def _normalize_questions(questions) -> tuple:
     """Validate ``questions`` -> ``(normalized, error)``. Entries carry ``qid`` (stable wire id
-    ``q<index>`` surfaces key answers by), ``question``, decorated ``choices``, bare
+    ``q<index>`` surfaces key answers by), ``question``, ``choices``, ``recommended_index``,
     ``choices_offered`` and ``multi_select``."""
     if not isinstance(questions, list) or not questions:
         return None, f"questions must be a non-empty array. {_SHAPE}"
@@ -95,20 +90,20 @@ def _normalize_questions(questions) -> tuple:
                               "Send real labels, or omit choices to ask open-ended.")
             choices = cleaned or None
         normalized.append({
-            "qid": f"q{index}", "id": str(item.get("id") or "").strip() or None, "question": text,
+            "qid": f"q{index}", "question": text,
+            "id": str(item.get("id") or "").strip() or None,
             "choices": list(choices) if choices else None,
-            "choices_offered": list(choices) if choices else None,
             "recommended_index": 0 if choices and len(choices) >= 2 else None,
+            "choices_offered": list(choices) if choices else None,
             "multi_select": bool(item.get("multi_select")) and bool(choices)})
     return normalized, None
 
 
-def _response_status(qid: str, answers: dict, multi: bool) -> tuple:
-    raw = answers.get(qid)
+def _response_status(raw, present: bool, multi: bool) -> tuple:
     cleaned = _clean_answer(raw, multi) if raw not in (None, "") else None
     if cleaned:
         return "answered", cleaned
-    return ("skipped" if qid in answers else "unanswered"), None
+    return ("skipped" if present else "unanswered"), None
 
 
 def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None) -> str:
@@ -119,11 +114,12 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     answers = reply.get("answers") or {}
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
-        raw, response_context = _unwrap_clarify_response(answers.get(entry["qid"]))
-        canonical_answers = dict(answers)
-        if entry["qid"] in answers:
-            canonical_answers[entry["qid"]] = raw
-        status, value = _response_status(entry["qid"], canonical_answers, entry["multi_select"])
+        qid = entry["qid"]
+        raw = answers.get(qid)
+        context = None
+        if isinstance(raw, ClarifyResponsePayload):
+            raw, context = raw.user_response, raw.response_context.strip()
+        status, value = _response_status(raw, qid in answers, entry["multi_select"])
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
@@ -131,8 +127,11 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
                "status": status, "user_response": value}
         if entry.get("id"):
             row["id"] = entry["id"]
-        if response_context is not None:
-            row["response_context"] = response_context
+        if context:
+            # A file alone answers an open question without inventing typed text.
+            if not entry["choices_offered"]:
+                row["status"] = "answered"
+            row["response_context"] = context
         responses.append(row)
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
@@ -149,7 +148,6 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
     if callback is None:
         return tool_error(_UNAVAILABLE)
     from agent.redact import redact_approval_display
-    from tools.human_input_hooks import human_input_request
 
     def prose(texts):
         if not texts:
@@ -166,11 +164,12 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
     shown = []
     for q in normalized:
         offered = prose(q["choices_offered"])
-        # Fork decision card: choices stay clean strings; renderers add the label from recommended_index.
         shown.append({**q, "question": prose([q["question"]])[0], "choices_offered": offered,
                       "choices": list(offered) if offered else None})
     # Observers see the questions only; the answers stay in the tool result.
-    with human_input_request("clarify", prompt="\n".join(q["question"] for q in shown)) as human:
+    asked = tuple(ClarifyQuestion(str(q["qid"]), str(q["question"]), tuple(q["choices_offered"] or ()), bool(q["multi_select"]))
+                  for q in shown)
+    with human_input_request("clarify", prompt="\n".join(str(q["question"]) for q in shown), questions=asked) as human:
         try:
             reply = callback(shown)
             human.outcome = str(reply.get("outcome") or "")
@@ -190,11 +189,11 @@ _BASE_CLARIFY_SCHEMA = {
     "description": (
         "Ask the user one or more questions when you need a decision or feedback. "
         "Pass every question "
-        f"in `questions` (1-{MAX_QUESTIONS} entries) — a single question is a "
+        "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). Per question: "
-        f"single-select (up to {MAX_CHOICES} choices — put your recommended "
+        "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
         "open-ended (omit choices). Options go ONLY in `choices`, never "
@@ -252,4 +251,5 @@ registry.register(
     handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback")),
     check_fn=check_clarify_requirements,
     emoji="❓",
+    self_checked_args=("questions",),
 )

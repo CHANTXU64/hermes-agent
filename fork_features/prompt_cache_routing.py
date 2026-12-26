@@ -14,23 +14,38 @@ def resolve_codex_prompt_cache_scope(agent: Any, session_id: str | None) -> str 
     sessions return ``None`` so the transport retains its content-addressed key;
     unavailable lineage lookup falls back to the physical session id.
     """
-    gateway_key = str(
-        getattr(agent, "_gateway_session_key", "") or ""
-    ).strip()
-    if gateway_key:
-        return gateway_key
+    from agent.agent_init_session import agent_interface
+    from agent.prompt_cache_scope import (
+        compression_lineage, declared_conversation_scope_safe, is_fork_cache_scope, is_sibling_cache_scope,
+    )
+
+    # A detached same-model fork cannot redo the parent's DB lookups. Preserve
+    # upstream content addressing for siblings, tagged forks and ordinary sessions.
+    inherited = getattr(agent, "_inherited_cache_scope", None)
+    if isinstance(inherited, str) and inherited:
+        if is_sibling_cache_scope(inherited) or is_fork_cache_scope(inherited):
+            return None
+        if inherited == session_id:
+            return getattr(agent, "_inherited_codex_physical_scope", None)
+        return inherited
+
+    # The upstream resolver ties the gateway key to its source and durable
+    # generation, and rejects explicit fork children and failed DB checks.
+    if getattr(agent, "_gateway_session_key", None):
+        declared = declared_conversation_scope_safe(agent)
+        if declared:
+            return declared
 
     original = str(session_id or "").strip()
     if not original:
         return None
 
     db = getattr(agent, "_session_db", None)
-    if db is None or not hasattr(db, "get_compression_lineage"):
-        return original
-
     try:
-        lineage = db.get_compression_lineage(original)
+        lineage = compression_lineage(original, db, persistence=agent_interface(agent))
     except Exception:
+        return original
+    if lineage is None:
         return original
 
     if (
@@ -110,10 +125,12 @@ def apply_codex_backend_cache_routing(
             {
                 str(key): str(value)
                 for key, value in existing_extra_headers.items()
-                if key and value is not None
+                if key and value is not None and str(key).lower() not in {
+                    "session-id", "session_id", "thread-id", "x-client-request-id",
+                }
             }
         )
-    merged_extra_headers.pop("session-id", None)
+
     if session_id:
         merged_extra_headers["session_id"] = session_id
     if final_cache_key:
@@ -124,3 +141,27 @@ def apply_codex_backend_cache_routing(
     else:
         routed.pop("extra_headers", None)
     return routed
+
+
+def reconcile_codex_wire_routing(agent: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep cache headers coherent even when middleware or Relay changes the key."""
+    from agent.codex_responses_adapter import classify_responses_route
+    from agent.prompt_cache_scope import is_sibling_cache_scope
+    from agent.transports.codex import _bounded_prompt_cache_key
+
+    is_codex, is_xai, endpoint = classify_responses_route(agent)
+    if not is_codex or is_xai or not endpoint.prompt_cache_key:
+        return kwargs
+    headers = kwargs.get("extra_headers")
+    headers = headers if isinstance(headers, dict) else {}
+    sid = getattr(agent, "session_id", None)
+    inherited = getattr(agent, "_inherited_cache_scope", None)
+    if sid and is_sibling_cache_scope(inherited) and headers.get("session_id") == inherited:
+        sid = inherited
+    if not isinstance(sid, str) or not sid:
+        return kwargs
+    return apply_codex_backend_cache_routing(
+        kwargs, session_id=sid, request_overrides=kwargs,
+        fallback_cache_key=headers.get("x-client-request-id"),
+        bound_key=lambda value: _bounded_prompt_cache_key(value) if isinstance(value, str) else None,
+    )

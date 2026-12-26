@@ -142,7 +142,7 @@ class TestConsolidationProposalSurfaces:
         token = set_current_write_origin("background_review")
         try:
             raw = memory_tool(
-                action="patch", old_text="standing rule", content="consolidated entry", store=store)
+                reason="Exercise memory regression", evidence="Verified test fixture", action="patch", old_text="standing rule", content="consolidated entry", store=store)
         finally:
             reset_current_write_origin(token)
         result = json.loads(raw)
@@ -172,9 +172,9 @@ class TestConsolidationProposalSurfaces:
 
         token = set_current_write_origin("background_review")
         try:
-            add_raw = memory_tool(action="add", content="y" * 600, store=store)
+            add_raw = memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", content="y" * 600, store=store)
             replace_raw = memory_tool(
-                action="patch", old_text="seed entry one", content="merged entry", store=store)
+                reason="Exercise memory regression", evidence="Verified test fixture", action="patch", old_text="seed entry one", content="merged entry", store=store)
         finally:
             reset_current_write_origin(token)
         assert json.loads(add_raw)["success"] is False  # the budget still rejects the add

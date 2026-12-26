@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.gateway.test_undo_rewind_session import store as store  # shared persistence fixture
+
 from agent.secret_scope import reset_secret_scope, set_secret_scope
 from gateway.config import GatewayConfig, Platform
 from gateway.config_env import _apply_env_overrides
@@ -52,30 +54,28 @@ assert adapter.platform == Platform.TELEGRAM
 
 @pytest.mark.parametrize("profile", [None, "general", "main"])
 def test_primary_profile_keys_round_trip(profile):
-    from gateway.run import _parse_session_key
+    from gateway.session import parse_session_key
     from gateway.session import SessionSource, build_session_key
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="17")
-    parsed = _parse_session_key(build_session_key(source, profile=profile))
+    parsed = parse_session_key(build_session_key(source, profile=profile))
+    assert parsed is not None
     assert parsed["chat_id"] == "123"
     assert parsed["thread_id"] == "17"
     assert parsed.get("profile") == profile
 
 
-def test_current_peer_does_not_adopt_retired_history(tmp_path, monkeypatch):
-    from gateway.session import SessionSource, SessionStore
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
-    db = store._db
+def test_current_peer_does_not_adopt_retired_history(store):
+    from gateway.session import SessionSource
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    db = store.persistence
     old_key = "agent:main:telegram:dm:123:account:work"
-    try:
-        db.create_session("retired-history", "telegram", user_id="123", chat_id="123",
-                          chat_type="dm", session_key=old_key)
-        db.append_message("retired-history", "user", "Preserve this history")
-        db.end_session("retired-history", "session_reset")
-        entry = store.get_or_create_session(SessionSource(
-            platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", user_id="123"))
-        assert entry.session_id != "retired-history"
-        assert db.get_session("retired-history")["session_key"] == old_key
-        assert store.load_transcript("retired-history")[0]["content"] == "Preserve this history"
-    finally:
-        db.close()
+    seed_session(db, "retired-history", "telegram", user_id="123", chat_id="123",
+                 chat_type="dm", session_key=old_key)
+    seed_messages(db, "retired-history", {"role": "user", "content": "Preserve this history"})
+    db.sessions.end("retired-history", "session_reset")
+    entry = store.get_or_create_session(SessionSource(
+        platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", user_id="123"))
+    assert entry.session_id != "retired-history"
+    assert db.sessions.get("retired-history").session_key == old_key
+    assert store.load_transcript("retired-history")[0]["content"] == "Preserve this history"

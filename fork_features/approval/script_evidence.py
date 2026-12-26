@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -958,6 +959,7 @@ def collect_direct_script_evidence(
     cwd: Optional[str] = None,
     source_kind: str = "shell",
     read_script: Optional[Callable[[str], Optional[str]]] = None,
+    remote: bool = False,
 ) -> list[dict[str, str]]:
     """Read bounded scripts directly executed or explicitly launched by path."""
     raw_paths = (
@@ -967,17 +969,22 @@ def collect_direct_script_evidence(
     )
     evidence: list[dict[str, str]] = []
     seen: set[str] = set()
-    base = os.path.abspath(os.path.expanduser(cwd or os.getcwd()))
+    # None means inherit the caller's cwd; an explicit empty cwd is an unknown
+    # execution directory (e.g. a strict Python kernel's staging directory).
+    base = None if remote or cwd == "" else os.path.abspath(os.path.expanduser(cwd or os.getcwd()))
 
     def add_direct_script(raw_path: str) -> None:
-        expanded = os.path.expanduser(raw_path)
-        resolved = os.path.abspath(
-            expanded if os.path.isabs(expanded) else os.path.join(base, expanded)
-        )
-        if resolved in seen or _is_virtualenv_console_entrypoint(resolved):
+        if remote:
+            # The controller's HOME, cwd, Git index and venv do not describe the remote machine.
+            resolved = posixpath.normpath(posixpath.join(cwd or "", raw_path)) if not raw_path.startswith("~") else raw_path
+        else:
+            expanded = os.path.expanduser(raw_path)
+            resolved = os.path.normpath(os.path.join(base or "", expanded))
+        absolute = posixpath.isabs(resolved) if remote else os.path.isabs(resolved)
+        if resolved in seen or (absolute and not remote and _is_virtualenv_console_entrypoint(resolved)):
             return
         seen.add(resolved)
-        if _is_git_tracked_path(resolved):
+        if absolute and not remote and _is_git_tracked_path(resolved):
             evidence.append(
                 {
                     "path": resolved,
@@ -986,10 +993,10 @@ def collect_direct_script_evidence(
                 }
             )
             return
-        content, truncated = _read_bounded_source(
-            resolved,
-            read_script=read_script,
-        )
+        if not absolute or (remote and read_script is None):
+            content, truncated = None, False
+        else:
+            content, truncated = _read_bounded_source(resolved, read_script=read_script)
         status = (
             "unreadable"
             if content is None

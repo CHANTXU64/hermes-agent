@@ -1,4 +1,4 @@
-# Current-turn Smart Approval and compatible scanner routing
+# Current-turn Smart Approval and official human review
 
 ## Purpose
 
@@ -11,10 +11,9 @@ It combines seven related guarantees:
 3. directly launched custom scripts and explicitly named local Python files provide best-effort source evidence without external dependency inspection; Git-tracked entries are identified without sending their source, while oversized untracked entries provide a bounded prefix;
 4. standard package-managed development tools are not misclassified as unreadable custom scripts;
 5. user-visible approval explanations follow Hermes' configured interface language;
-6. a first Smart Review denial exposes one legitimate text-similar retry route; an existing legal bypass or a later `approve` remains effective, while a second `deny` can fall back to one-shot human approval;
-7. a denial or timeout on that repeat one-shot card is final for the same or similar Terminal/`execute_code` action in that user turn, without changing ordinary approval behavior.
+6. Use the official human-review path on the first eligible Smart denial. Hard blocks and unavailable review routes do not grant permission. Do not reintroduce a second denial, text similarity, or a Fork denial latch. The Fork supplies conversation evidence, script inspection and structured assessment; the official gate owns authorization, transport, retry and persistence.
 
-It also validates the Tirith command-line protocol before trusting a same-named executable found on `PATH`.
+The Tirith scanner was retired. Historical scanner and retry records are not current requirements.
 
 ## Approval context contract
 
@@ -67,7 +66,7 @@ Instead:
 
 The reviewer judges the visible operation, current authorization, and actual operational consequences. This is bounded entry-point context, not a source-code supply-chain audit.
 
-## Tirith compatibility contract
+## Historical Tirith compatibility contract (retired; do not restore)
 
 Multiple unrelated packages can install an executable named `tirith`. Existence on `PATH` is therefore not proof that the binary implements Hermes's scanner protocol.
 
@@ -118,19 +117,9 @@ Language resolution reuses `agent.i18n.get_language()`: `HERMES_LANGUAGE` overri
 `display.language`, which falls back to English. Message text, historical summaries,
 and system scaffolding are not used to guess the presentation language.
 
-## Automatic Smart denial and repeat one-shot approval
+## Official first-denial review
 
-This retry route begins only after Smart Review returns `deny` for a Terminal command or `execute_code` source:
-
-1. The first denial returns the structured Smart Review reason and tells the main agent that, only if the operation is still necessary, it may submit the same or a textually similar action again in the same real user turn.
-2. Retry candidates are limited to the same approval session, verified user turn, and tool kind (`shell` or `python`). Text is whitespace-normalized; exact normalized text matches immediately, otherwise a bounded first/last 8,192-character `SequenceMatcher(autojunk=False)` comparison uses a `0.86` threshold.
-3. The second actual action follows the normal current approval path. YOLO/mode-off, an existing valid allowlist or session approval, and a current Smart Review `approve` may release it normally; a current `escalate` retains the ordinary manual-approval behavior.
-4. Only when the current Smart Review still returns `deny` does text similarity consume the first-denial state and route the current second command or full Python source to a fresh one-shot human card. That card disables session/permanent approval.
-5. A denial or timeout on this repeat one-shot card creates a same-turn latch for similar actions. Ordinary manual approval, a normal Smart `escalate`, and selected approval transports keep their prior behavior and do not create this repeat-specific latch.
-
-This mechanism does not prove semantic equivalence, reuse prior authorization, or compare shell tokens, launchers, paths, targets, Python ASTs, here-doc structure, indentation, or effects. A false-positive similarity match can only produce an extra human card; it cannot execute an action automatically.
-
-Both a real session identifier and a real turn identifier are required. State is in memory and is cleared with the session; it is intentionally not persisted across Gateway/process restart. A successful one-shot consumes the retry state and creates no reusable authorization. If no live approval callback exists, the route fails closed with `approval_unavailable`, creates no pending request, and restores the repeat state so a later retry can reach a subsequently registered callback.
+Use the official human-review path on the first eligible Smart denial. Hard blocks and unavailable review routes do not grant permission. Do not reintroduce a second denial, text similarity, or a Fork denial latch. The Fork supplies conversation evidence, script inspection and structured assessment; the official gate owns authorization, transport, retry and persistence.
 
 Gateway restart/stop remains an independent deterministic hard block inside the running Gateway. Repeating it does not create an approval card and does not execute it. Computer Use, Cron, and cross-tool intent tracking are outside this feature.
 
@@ -143,29 +132,23 @@ Gateway restart/stop remains an independent deterministic hard block inside the 
 - `agent/agent_runtime_helpers.py`, `model_tools.py`
   - propagation across execution paths; `model_tools.py` binds the request-local Fork context
 - `fork_features/approval/policy.py`
-  - the only public Fork Smart Approval facade: request-local context, context construction, structured reviewer access, direct-script evidence access, and same-turn retry state
+  - request-local context, structured risk assessment and entry-script evidence.
 - `fork_features/approval/script_evidence.py`
   - internal Policy implementation for direct-entry and explicit-path identification, including literal `terminal()` child commands; no import dependency traversal; Git-index tracking decides whether source is skipped, while oversized untracked source returns a bounded prefix
 - `fork_features/approval/smart_review.py`
   - internal Policy implementation for the reviewer prompt, structured result parsing, and risk/authorization contract
-- `fork_features/approval/retry_policy.py`
-  - internal Policy implementation for same-turn Smart-denial retry state, text-only similarity policy, repeat-card denial latch, and approval descriptions
 - `fork_features/approval/runtime.py`
   - concrete bounded script readers, structured auxiliary-client call, language selection and policy construction; no import of the approval gate; Terminal and `execute_code` share these readers directly
-- `tools/approval.py`
-  - gate-owned retry identity and shared lock are passed to the Fork runtime; deterministic floors, YOLO/mode/allowlists, Tirith warning keys, structured-verdict execution, manual approval transport, persistence, observability, and fail-closed stay here
-- `tools/tirith_security.py`
-  - scanner-protocol validation and compatible-path selection
+- `approval/gate.py`, `approval/context.py` and `approval/smart.py` own the official gate, review path and dispatch policy.
 - `tools/terminal_tool.py`
   - Terminal guard integration and the existing hard Gateway-lifecycle floor
 - `tools/code_execution_tool.py`
   - complete visible Python-source review path
 - `tests/fork_features/approval/test_smart_approval_context.py`
 - `tests/fork_features/approval/test_policy_boundary.py`
-- `tests/tools/test_denial_retry_escalation.py`
+- `tests/fork_features/approval/test_gate_integration.py`
 - `tests/fork_features/approval/`
 - `tests/hermes_cli/test_gateway_restart_loop.py`
-- `tests/tools/test_tirith_security.py`
 
 ## Maintenance evidence for this boundary
 
@@ -226,7 +209,7 @@ Preserve this fork behavior unless upstream provides an equivalent contract cove
 - package-managed virtual-environment console-entry handling without test-name whitelists;
 - Tirith protocol validation before accepting a PATH candidate;
 - language-aware human presentation while preserving structured enums;
-- first-Smart-denial guidance, legal-release priority, second-denial text-similar one-shot fallback, and repeat-card-only same-turn denial/timeout latching;
+- official first-denial human review without a second-denial latch;
 - the unchanged hard block for Gateway lifecycle actions;
 - Fork policy bodies under `fork_features/approval` with thin host integration.
 
@@ -234,7 +217,9 @@ If upstream implements a broader recursive analyzer or a different conversation-
 
 ## Verification
 
-Run at minimum:
+Current gate: `scripts/run_tests.sh tests/fork_features/approval tests/approval/test_approval.py tests/agent/test_terminal_approval_batch.py tests/tools/test_write_approval.py`.
+
+Historical commands and evidence below apply to previous host versions only:
 
 ```bash
 scripts/run_tests.sh \

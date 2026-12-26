@@ -15,7 +15,7 @@ def build_adopt_rematerializer(
     agent: Any,
     *,
     prepared_request: Any,
-    original_messages: List[Dict[str, Any]],
+    original_messages: list[dict[str, Any]],
     current_turn_user_idx: int,
     canonicalize_tool_calls: Callable[[list], None],
 ) -> Optional[Callable[[list], Any]]:
@@ -68,12 +68,12 @@ def build_adopt_rematerializer(
         endpoint=endpoint,
     )
 
-    def _convert(messages: List[Dict[str, Any]]) -> list[dict[str, Any]]:
+    def _convert(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from agent.message_sanitization import apply_reasoning_content_policy
 
-        prepared: List[Dict[str, Any]] = []
+        prepared: list[dict[str, Any]] = []
         for source in messages:
-            api_message: Dict[str, Any] = copy.deepcopy(source)
+            api_message: dict[str, Any] = copy.deepcopy(source)
             apply_reasoning_content_policy(
                 source,
                 api_message,

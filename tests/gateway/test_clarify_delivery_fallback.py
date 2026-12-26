@@ -1,7 +1,7 @@
 """A clarify card that cannot render is retried as plain text, and a card that fails late does
 not pass for user inactivity (#112684).
 
-Real ``TurnRunner._clarify_callback_sync`` + real ``tools.clarify_gateway`` + a real gateway loop
+Real ``TurnRunner._clarify_callback_sync`` + real ``approval.clarify_gateway`` + a real gateway loop
 thread; the adapter is Telegram-shaped (``SendResult`` shapes from
 ``plugins/platforms/telegram/adapter.py::_send_prompt``) with a native ``send_clarify`` override.
 """
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from tools import clarify_gateway as cm
+from approval import clarify_gateway as cm
 
 UNDELIVERED = "[clarify prompt could not be delivered"  # prefix shared by every delivery notice
 PICK = [{"qid": "q0", "question": "Pick?", "choices": ["alpha", "beta"], "multi_select": False}]
@@ -82,9 +82,21 @@ def _runner(adapter, loop, monkeypatch, timeout=5):
     return runner
 
 
+def test_abandoned_worker_cannot_register_a_late_question(loop, monkeypatch):
+    adapter = _CardAdapter(None)
+    runner = _runner(adapter, loop, monkeypatch, timeout=2)
+    runner._ctx.abandoned = threading.Event()
+    runner._ctx.abandoned.set()
+    _answer_once_text_prompt_is_seen(adapter, "beta")
+    assert runner._ask_clarify_question("Pick?", ["alpha", "beta"], False) == (cm.CANCELLED, False)
+    assert not cm.has_pending("sk-fallback")
+    assert not adapter.cards and not adapter.sent_text
+
+
 def _answer_once_text_prompt_is_seen(adapter, text):
     """Answer causally from the adapter's plain-text send, never from a timing poll."""
-    adapter.on_text_sent = lambda: cm.resolve_text_response_for_session("sk-fallback", text)
+    adapter.on_text_sent = lambda: cm.attempt_text_response(
+        cm.get_pending_for_session("sk-fallback", include_choice_prompts=True).clarify_id, text)
 
 
 # --- Atom: the platform rejects the native card -> plain-text question instead of a sentinel ---
@@ -100,6 +112,57 @@ def test_rejected_card_is_reasked_as_plain_text_and_the_typed_answer_counts(loop
     assert reply == {"answers": {"q0": "beta"}, "outcome": "submitted"}  # the numbered text prompt maps "2" back to the choice
     assert adapter.cards == 1
     assert len(adapter.sent_text) == 1 and "1. alpha" in adapter.sent_text[0]
+
+
+def test_gateway_renders_recommendation_but_returns_raw_choice(loop, monkeypatch):
+    from tools.clarify_tool import clarify_tool
+
+    async def rejected():
+        return SendResult(success=False, error="BUTTON_TYPE_INVALID")
+
+    adapter = _CardAdapter(rejected)
+    _answer_once_text_prompt_is_seen(adapter, "1")
+    question = {"id": "plan", "question": "Apply the patch?", "choices": ["Apply", "Reject"]}
+    result = json.loads(clarify_tool([question], _runner(adapter, loop, monkeypatch)._clarify_callback_sync))
+    assert adapter.sent_text[0].count("Apply (Recommended)") == 1
+    assert result["responses"][0] == {
+        "id": "plan", "question": question["question"], "choices_offered": question["choices"],
+        "user_response": "Apply", "status": "answered",
+    }
+
+
+def test_clarify_attachment_round_trip_through_card_and_inbound(loop, monkeypatch):
+    """Real tool -> TurnRunner -> pending card -> inbound message -> tool JSON."""
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+    from tools.clarify_tool import clarify_tool
+
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="user1")
+    event = MessageEvent(text="1,3", source=source, message_type=MessageType.DOCUMENT,
+                         media_urls=["/host/scope.pdf"], media_types=["application/pdf"])
+    visible = "/root/.hermes/cache/documents/scope.pdf"
+    monkeypatch.setattr("terminal_backends.credential_files.to_agent_visible_cache_path", lambda *a, **k: visible)
+    inbound = object.__new__(GatewayRunner)
+    inbound._scale_to_zero_note_real_inbound = lambda: None
+    inbound._is_user_authorized_for_source = lambda source, **kwargs: True
+    inbound._session_key_for_source = lambda source: "sk-fallback"
+    inbound._delivery_adapter_for = lambda source: adapter
+
+    async def answer_card():
+        assert await inbound._handle_message(event) == ""
+        return SendResult(success=True, message_id="card")
+
+    adapter = _CardAdapter(answer_card)
+    turn = _runner(adapter, loop, monkeypatch)
+    question = {"question": "Which checks should run?", "choices": ["Build", "Lint", "Test"], "multi_select": True}
+    result = json.loads(clarify_tool([question], turn._clarify_callback_sync))
+    assert result["outcome"] == "submitted"
+    row, = result["responses"]
+    assert row["status"] == "answered" and row["user_response"] == ["Build", "Test"]
+    assert visible in row["response_context"] and "/host/" not in row["response_context"]
+    assert not cm.has_pending("sk-fallback")
 
 
 def test_declined_card_is_never_reasked_as_text(loop, monkeypatch):
@@ -224,3 +287,39 @@ def test_no_status_adapter_reports_the_missing_surface_not_inactivity(loop, monk
         [{"qid": "q0", "question": "One?", "choices": ["a"], "multi_select": False}])
     assert reply["outcome"] == "undelivered"
     assert reply["notice"].startswith(UNDELIVERED)
+
+
+# --- Atom: a question delivered as numbered text is the session's open question ------------
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_text_fallback_question_is_registered_for_viewers_and_a_later_owner(loop, monkeypatch, late):
+    """The card fails (at once, or after the ack window) and the numbered text arrives: while the
+    waiter is active the owner holds the same question it would for a native card."""
+    from gateway import run_turn_runner_clarify_delivery as delivery
+
+    monkeypatch.setattr(delivery, "SEND_ACK_WINDOW", 0.2)
+
+    async def rejected():
+        if late:
+            await asyncio.sleep(0.6)  # health: allow HX013 -- a failure after the ack window is under test
+        return SendResult(success=False, error="Bad Request: BUTTON_TYPE_INVALID")
+
+    adapter = _CardAdapter(rejected)
+    opened, settled = [], []
+
+    def register_clarify(session_id, generation, entry, timeout_s=None):
+        waiting = cm.get_pending_for_session("sk-fallback", include_choice_prompts=True)
+        opened.append((entry.clarify_id, waiting is not None and waiting.clarify_id == entry.clarify_id))
+        cm.attempt_text_response(entry.clarify_id, "beta")  # answered only once the owner holds it
+
+    owner = SimpleNamespace(register_clarify=register_clarify,
+                            sessions={"s": SimpleNamespace(controls=SimpleNamespace(snapshot=lambda *a: ()))})
+    monkeypatch.setattr("gateway.session_prompt_restore.settle_prompt",
+                        lambda _authority, _session_id, clarify_id: settled.append(clarify_id))
+    runner = _runner(adapter, loop, monkeypatch, timeout=3)
+    runner._approval_owner = (owner, "s", 1)
+    response, answered = runner._ask_clarify_question("Pick?", ["alpha", "beta"], False)
+    assert (response, answered) == ("beta", True) and len(adapter.sent_text) == 1
+    [(clarify_id, while_waiting)] = opened
+    assert while_waiting and settled == [clarify_id], "the question opened once, then settled"

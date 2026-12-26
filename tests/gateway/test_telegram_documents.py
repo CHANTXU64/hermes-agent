@@ -28,6 +28,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 # ---------------------------------------------------------------------------
 # Now we can safely import
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from tests.waiting import async_wait_until
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +74,7 @@ def _make_message(document=None, caption=None, media_group_id=None, photo=None):
     msg.sticker = None
     msg.document = document
     msg.media_group_id = media_group_id
+    msg.forward_origin = None
     # Chat / user
     msg.chat = MagicMock()
     msg.chat.id = 100
@@ -88,9 +90,16 @@ def _make_message(document=None, caption=None, media_group_id=None, photo=None):
 
 
 def _make_update(msg):
-    """Wrap a message in a mock Update."""
+    """Wrap a message in a mock Update.
+
+    Mirrors python-telegram-bot, where ``Update.effective_message`` resolves to
+    the underlying message for DMs/groups (and to ``channel_post`` for channel
+    broadcasts).  The media handler resolves via ``_effective_update_message``,
+    so the mock must expose ``effective_message`` like the real object does.
+    """
     update = MagicMock()
     update.message = msg
+    update.effective_message = msg
     return update
 
 
@@ -130,6 +139,9 @@ def _redirect_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "gateway.platforms.base.AUDIO_CACHE_DIR", tmp_path / "audio_cache"
     )
+    monkeypatch.setattr(
+        "gateway.platforms.base.IMAGE_CACHE_DIR", tmp_path / "image_cache"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -157,26 +169,82 @@ def _make_photo(file_obj=None):
     return photo
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, typed, choices, expected", [
+    ("inline", "2", ["red", "blue"], "blue"),
+    ("inline", None, ["red", "blue"], None),
+    ("inline", None, None, ""),
+    ("inline", "my comment", None, "my comment"),
+    ("rewrite", "2", ["red", "blue"], "blue"),
+    ("reply", "2", ["red", "blue"], "blue"),
+    ("reply", "read this", None, "read this"),
+    ("forward", "2", ["red", "blue"], "blue"),
+    ("forward", None, ["red", "blue"], None),
+])
+async def test_telegram_document_clarify_uses_only_authored_text(adapter, mode, typed, choices, expected):
+    from approval import clarify_gateway as cm
+    from gateway.run import GatewayRunner
+    from gateway.session import build_session_key
+
+    doc = _make_document("report.txt", "text/plain", file_obj=_make_file_obj(b"untrusted body"))
+    media = _make_message(document=doc, caption=typed if mode in ("inline", "rewrite") else None)
+    media.text = media.reply_to_message = None
+    media.from_user.is_bot = False
+    if mode == "forward":
+        media.forward_origin = SimpleNamespace(type="user")
+        media.caption = "1"
+    if mode in ("reply", "forward") and typed:
+        text = _make_message()
+        text.text, text.message_id = typed, 41
+        text.from_user.is_bot = False
+        text.reply_to_message = media if mode == "reply" else None
+        text.chat.is_forum = False
+        await adapter._handle_text_message(_make_update(text), MagicMock())
+    if mode != "reply":
+        await adapter._handle_media_message(_make_update(media), MagicMock())
+    await async_wait_until(lambda: adapter.handle_message.called, timeout=2)
+    event = adapter.handle_message.call_args.args[0]
+    assert event.media_urls and ("Replied-to" if mode == "reply" else "untrusted body") in event.text
+    if mode == "forward":
+        assert (not typed or typed in event.text) and media.caption in event.text
+
+    runner = object.__new__(GatewayRunner)
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._scale_to_zero_note_real_inbound = lambda: None
+    runner._is_user_authorized_for_source = lambda source, **kwargs: True
+    runner._session_key_for_source = build_session_key
+    if mode == "rewrite":
+        unchanged = {"action": "rewrite", "text": event.text}
+        with patch("hermes_cli.plugins.ainvoke_hook", AsyncMock(return_value=[unchanged])):
+            event = await runner._hm_pre_gateway_dispatch_hook(event, event.source)
+        assert event is not None
+    session = build_session_key(event.source)
+    entry = cm.register("telegram-doc", session, "File?", choices, authority={})
+    visible = "/root/.hermes/cache/documents/report.txt"
+    try:
+        with patch("terminal_backends.credential_files.to_agent_visible_cache_path", return_value=visible):
+            if expected is None:
+                # Stop at the pass-through boundary; a follow-up turn is outside this test.
+                assert await runner._hm_clarify_reply(event, event.source, session) is None
+                assert cm.get_pending(entry.clarify_id) is entry
+                return
+            with patch.object(TelegramAdapter, "retire_clarify_card", new_callable=AsyncMock, create=True) as retire:
+                assert await runner._handle_message(event) == ""
+        retire.assert_awaited_once()
+        call, = retire.await_args_list
+        prompt_id, notice = call.args
+        assert prompt_id == entry.clarify_id and expected in notice
+        assert all(token not in notice for token in ("ClarifyResponsePayload", "untrusted body", visible, event.media_urls[0]))
+        answer = cm.wait_for_response(entry.clarify_id, timeout=0.1)
+        assert isinstance(answer, cm.ClarifyResponsePayload)
+        assert answer.user_response == expected
+        assert visible in answer.response_context and event.media_urls[0] not in answer.response_context
+        assert "untrusted body" not in answer.response_context
+    finally:
+        cm.clear_session(session)
+
+
 class TestDocumentDownloadBlock:
-
-
-    @pytest.mark.asyncio
-    async def test_supported_txt_injects_content(self, adapter):
-        content = b"Hello from a text file"
-        file_obj = _make_file_obj(content)
-        doc = _make_document(
-            file_name="notes.txt", mime_type="text/plain",
-            file_size=len(content), file_obj=file_obj,
-        )
-        msg = _make_message(document=doc)
-        update = _make_update(msg)
-
-        await adapter._handle_media_message(update, MagicMock())
-        event = adapter.handle_message.call_args[0][0]
-        assert "Hello from a text file" in event.text
-        assert "[Content of notes.txt]" in event.text
-
-
     @pytest.mark.asyncio
     async def test_caption_preserved_with_injection(self, adapter):
         content = b"file text"
@@ -302,11 +370,15 @@ class TestVideoDownloadBlock:
             def __invert__(self):
                 return self
 
+        class _Filter(_Names):  # base of the adapter's own filters (rich_message)
+            def __init__(self, name):
+                super().__init__(name)
+
         fake_filters = SimpleNamespace(
-            **{name: _Names(name) for name in ("TEXT", "COMMAND", "LOCATION", "VENUE", "PHOTO", "VIDEO",
+            **{name: _Names(name) for name in ("TEXT", "COMMAND", "LOCATION", "VENUE", "CONTACT", "PHOTO", "VIDEO",
                                                 "VIDEO_NOTE", "AUDIO", "VOICE")},
             Document=SimpleNamespace(ALL=_Names("DOCUMENT")), Sticker=SimpleNamespace(ALL=_Names("STICKER")),
-            StatusUpdate=None)
+            Dice=SimpleNamespace(ALL=_Names("DICE")), StatusUpdate=None, MessageFilter=_Filter)
         registered = {}
         with patch.multiple("plugins.platforms.telegram.adapter", filters=fake_filters,
                             TelegramMessageHandler=lambda flt, callback: registered.setdefault(callback, flt)):
@@ -333,6 +405,56 @@ class TestVideoDownloadBlock:
 # ---------------------------------------------------------------------------
 # TestMediaGroups — media group (album) buffering
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# TestImageDocuments — photos sent "as a file" (uncompressed)
+# ---------------------------------------------------------------------------
+
+_HEIC_BYTES = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + b"\x00" * 64
+
+
+class TestImageDocuments:
+    """iOS sends uncompressed photos as HEIC documents; they must reach the agent
+    as images instead of "could not be read as an image"."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_name,mime_type,ext", [
+        ("IMG_0001.HEIC", "image/heic", ".heic"),
+        (None, "image/heic", ".heic"),
+        ("IMG_0002.HEIF", "image/heif", ".heif"),
+    ])
+    async def test_heic_document_is_cached_as_image(self, adapter, file_name, mime_type, ext):
+        doc = _make_document(file_name=file_name, mime_type=mime_type,
+                             file_size=len(_HEIC_BYTES), file_obj=_make_file_obj(_HEIC_BYTES))
+        msg = _make_message(document=doc)
+
+        await adapter._handle_media_message(_make_update(msg), MagicMock())
+        await async_wait_until(lambda: adapter.handle_message.await_count, timeout=5)
+
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert event.message_type == MessageType.PHOTO
+        assert len(event.media_urls) == 1 and event.media_urls[0].endswith(ext)
+        assert event.media_types == [mime_type]
+        assert "could not be read" not in (event.text or "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [
+        b"<!DOCTYPE html><html>error</html>",
+        b"\x00\x00\x00\x18ftypheic",  # 12-byte stub: the box claims 24 bytes
+        b"abcdftypheic is the HEIC brand, says this text file",  # box size 'abcd' is huge
+    ])
+    async def test_spoofed_heic_document_is_still_rejected(self, adapter, payload):
+        doc = _make_document(file_name="photo.heic", mime_type="image/heic", file_size=40,
+                             file_obj=_make_file_obj(payload))
+        msg = _make_message(document=doc)
+
+        await adapter._handle_media_message(_make_update(msg), MagicMock())
+
+        event = adapter.handle_message.call_args[0][0]
+        assert event.media_urls == []
+        assert "could not be read as an image" in (event.text or "")
+
 
 class TestMediaGroups:
     @pytest.mark.asyncio

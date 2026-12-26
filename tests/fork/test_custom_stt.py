@@ -9,12 +9,12 @@ pytestmark = pytest.mark.usefixtures("disable_lazy_stt_install")
 
 @pytest.fixture
 def disable_lazy_stt_install():
-    with patch("tools.transcription_tools._try_lazy_install_stt", return_value=False):
+    with patch("speech.transcription.transcriber._try_lazy_install_stt", return_value=False):
         yield
 
 
 def test_custom_api_when_configured():
-    from tools.transcription_tools import _get_provider
+    from speech.transcription.transcriber import _get_provider
     stt_config = {
         "provider": "custom_api",
         "custom_api": {

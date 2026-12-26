@@ -12,19 +12,21 @@ These tests exercise the real resolution chain (config on disk → check_fn →
 ``get_tool_definitions``) against a temp ``HERMES_HOME``, not mocks.
 """
 
+from tests.fork_features.memory_fixtures import audited_args
+
 import json
 
 import pytest
 import hermes_yaml as yaml
 
-from model_tools import get_tool_definitions
+from tools.schemas import get_tool_definitions
 
 
 @pytest.fixture(autouse=True)
 def _clear_caches():
     """check_fn results and tool definitions are both cached; config written by
     a test only takes effect once those are dropped."""
-    from model_tools import _clear_tool_defs_cache
+    from tools.schemas import _clear_tool_defs_cache
     from tools.registry import invalidate_check_fn_cache
 
     invalidate_check_fn_cache()
@@ -186,17 +188,8 @@ class TestIndependentStoreWriteGates:
         from tools.memory_tool import memory_tool
 
         store = self._store(memory_enabled=False, user_profile_enabled=True)
-        denied = json.loads(memory_tool(action="add", target="memory", content="fact", store=store))
-        allowed = json.loads(
-            memory_tool(
-                action="add",
-                target="user",
-                content="pref",
-                reason="verify enabled user-profile store",
-                evidence="test fixture",
-                store=store,
-            )
-        )
+        denied = json.loads(memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="memory", content="fact", store=store))
+        allowed = json.loads(memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="user", content="pref", store=store))
 
         assert denied["success"] is False
         assert denied["target"] == "memory"
@@ -206,17 +199,8 @@ class TestIndependentStoreWriteGates:
         from tools.memory_tool import memory_tool
 
         store = self._store(memory_enabled=True, user_profile_enabled=False)
-        denied = json.loads(memory_tool(action="add", target="user", content="pref", store=store))
-        allowed = json.loads(
-            memory_tool(
-                action="add",
-                target="memory",
-                content="fact",
-                reason="verify enabled memory store",
-                evidence="test fixture",
-                store=store,
-            )
-        )
+        denied = json.loads(memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="user", content="pref", store=store))
+        allowed = json.loads(memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="memory", content="fact", store=store))
 
         assert denied["success"] is False
         assert denied["target"] == "user"
@@ -227,7 +211,7 @@ class TestIndependentStoreWriteGates:
 
         store = self._store(memory_enabled=False, user_profile_enabled=True)
         result = apply_memory_pending(
-            {"action": "add", "target": "memory", "content": "fact"}, store
+            audited_args({"action": "add", "target": "memory", "content": "fact"}), store
         )
 
         assert result["success"] is False
@@ -241,14 +225,14 @@ class TestIndependentStoreWriteGates:
 
         store = self._store(memory_enabled=True, user_profile_enabled=True)
         result = json.loads(
-            memory_tool(action="add", target="x" * 10_000, content="fact", store=store)
+            memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="x" * 10_000, content="fact", store=store)
         )
 
         assert result["success"] is False
         assert len(result["error"]) <= _MAX_TOOL_ERROR_CHARS + 32
 
         short = json.loads(
-            memory_tool(action="add", target="bogus", content="fact", store=store)
+            memory_tool(reason="Exercise memory regression", evidence="Verified test fixture", action="add", target="bogus", content="fact", store=store)
         )
         assert short["success"] is False
         assert short["error"]

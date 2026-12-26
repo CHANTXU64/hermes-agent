@@ -67,7 +67,7 @@ def _runner(adapter):
     runner.session_store.get_or_create_session.return_value = entry
     runner.session_store.load_transcript.return_value = []
     runner.session_store.has_any_sessions.return_value = True
-    runner._running_agents, runner._pending_messages, runner._pending_approvals = {}, {}, {}
+    runner._running_agents, runner._pending_messages = {}, {}
     runner._session_db = None
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
@@ -76,10 +76,11 @@ def _runner(adapter):
 
 
 @pytest.mark.asyncio
-async def test_a_chat_answers_the_plugin_command_choice_with_a_typed_number(monkeypatch):
+@pytest.mark.parametrize("with_attachment", [False, True])
+async def test_a_chat_answers_the_plugin_command_choice_with_a_typed_number(monkeypatch, with_attachment):
     from hermes_cli import plugins as plugins_mod
     from hermes_cli.plugin_choices import ask_choice
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     adapter = _TextAdapter()
     runner = _runner(adapter)
@@ -95,7 +96,13 @@ async def test_a_chat_answers_the_plugin_command_choice_with_a_typed_number(monk
     await async_wait_until(lambda: any("Model routes" in s for s in adapter.sent), timeout=10)
     prompt = next(s for s in adapter.sent if "Model routes" in s)
     assert "Delegation mode" in prompt and "delegation.model / parent model" in prompt, prompt
-    await adapter.handle_message(event("2"))  # the command still runs: this must answer it, not queue
+    reply = event("2")
+    if with_attachment:
+        reply.message_type = MessageType.DOCUMENT
+        reply.media_urls = ["/host/cache/documents/modes.pdf"]
+        reply.media_types = ["application/pdf"]
+        monkeypatch.setattr("terminal_backends.credential_files.to_agent_visible_cache_path", lambda *a, **kw: None)
+    await adapter.handle_message(reply)  # the command still runs: this must answer it, not queue
     await async_wait_until(lambda: any(s.startswith("MODE=") for s in adapter.sent), timeout=10)
     assert [s for s in adapter.sent if s.startswith("MODE=")] == ["MODE=model_map"], adapter.sent
 

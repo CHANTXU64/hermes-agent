@@ -2,7 +2,7 @@
 """Memory Tool - persistent curated memory (MEMORY.md = agent notes, USER.md = user
 profile). Both enter the system prompt as a FROZEN snapshot at session start;
 mid-session writes hit disk but never change the prompt (prefix cache intact).
-Single `memory` tool: add/patch/remove or a batch `operations` list."""
+Single `memory` tool: audited add/patch/remove, batch mutations, or read-only history."""
 
 import copy
 import json
@@ -14,6 +14,10 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from utils import is_truthy_value
 from tools.registry import no_cache_check_fn
+from tools.context import host_feature_enabled
+from fork_features.memory_governance import (
+    GOVERNANCE_METADATA_FIELDS, REPLACE_REMOVED, build_memory_schema, forwarded_memory_kwargs,
+)
 
 # fcntl is Unix-only; Windows uses msvcrt. MemoryStore reads both lazily from
 # this module (tests patch ``memory_tool.fcntl``).
@@ -41,7 +45,7 @@ def get_memory_dir() -> Path:
 
 
 from tools.memory_tool_store import (
-    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, MemoryStoreTransaction, _scan_memory_content)
+    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
 
 
 def load_on_disk_store() -> MemoryStore:
@@ -72,9 +76,10 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
         if result.get("success"):
             payload["operations"] = [op if entry is None else {**op, "matched_entry": entry}
                                      for op, entry in zip(payload["operations"], result["matched_entries"])]
-    elif payload.get("action") in _BG_DELETE_ACTIONS:
-        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"])
-        if result.get("success"):
+    elif payload.get("action") in (*_BG_DELETE_ACTIONS, "add"):
+        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"],
+                                     content=payload.get("content"))
+        if result.get("success") and payload["action"] != "add":
             payload["matched_entry"] = result["matched_entry"]
     else:
         return None
@@ -85,7 +90,7 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
     """JSON tool-result string when the write must NOT proceed (blocked or staged
     for approval), None to proceed. Fails open if the gate module can't load."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
     except Exception:
         return None
     decision = wa.evaluate_gate(wa.MEMORY, inline_summary=summary, inline_detail=detail)
@@ -102,20 +107,13 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
                       ensure_ascii=False)
 
 
-# action -> (store call, gate (summary, detail) text) for the live tool path and staged replay
-# Fork retains audited whole-entry replace alongside upstream's span patch.
-_STORE_ACTIONS = {
-    "add": (lambda store, target, content, old_text, entry=None: store.add(target, content),
-            lambda label, content, old_text: (f"add to {label}", content or "")),
-    "replace": (lambda store, target, content, old_text, entry=None: store.replace(target, old_text, content, entry),
-                lambda label, content, old_text: (f"replace in {label}",
-                                                  f"entry matching: {old_text}\nwhole entry becomes: {content}")),
-    "remove": (lambda store, target, content, old_text, entry=None: store.remove(target, old_text, entry),
-               lambda label, content, old_text: (f"remove from {label}", old_text or "")),
-    "patch": (lambda store, target, content, old_text, entry=None: store.patch(target, old_text, content, entry),
-              lambda label, content, old_text: (f"patch in {label}",
-                                                f"entry matching: {old_text}\nspan '{old_text}' becomes: {content} "
-                                                "(rest of the entry is kept)"))}
+# Gate summaries, also used for pinned approval replay.
+_GATE_DETAILS = {
+    "add": lambda label, content, old: (f"add to {label}", content or ""),
+    "replace": lambda label, content, old: (f"replace in {label}", f"entry matching: {old}\nwhole entry becomes: {content}"),
+    "remove": lambda label, content, old: (f"remove from {label}", old or ""),
+    "patch": lambda label, content, old: (f"patch in {label}", f"span '{old}' becomes: {content} (rest is kept)"),
+}
 
 
 def _batch_op_line(op: dict[str, Any]) -> str:
@@ -138,7 +136,7 @@ def _apply_write_gate(store: "MemoryStore", action: str, target: str, content: O
         return _gate_or_stage(store, f"apply {len(operations)} op(s) to {label}",
                               "\n".join(_batch_op_line(op) for op in operations),
                               {"action": "batch", "target": target, "operations": operations, **extra})
-    return _gate_or_stage(store, *_STORE_ACTIONS[action][1](label, content, old_text),
+    return _gate_or_stage(store, *_GATE_DETAILS[action](label, content, old_text),
                           {"action": action, "target": target, "content": content, "old_text": old_text, **extra})
 
 
@@ -149,7 +147,7 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
     if action == "add" and not content:
         FAILURE_CLASS.set("missing_content")
         return tool_error("Content is required for 'add' action.", success=False)
-    if action in ("replace", "remove", "patch") and not old_text:
+    if action in ("remove", "patch") and not old_text:
         FAILURE_CLASS.set("missing_old_text")
         return json.dumps({
             "success": False,
@@ -157,9 +155,6 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
                       f"to {action}. None was provided. Reissue the {action} with old_text "
                       f"set to part of one of the current_entries below."),
             "current_entries": store._entries_for(target), "usage": store._usage(target)}, ensure_ascii=False)
-    if action == "replace" and not content:
-        FAILURE_CLASS.set("missing_content")
-        return tool_error("content is required for 'replace' action.", success=False)
     if action == "patch" and not content:
         FAILURE_CLASS.set("missing_content")
         return tool_error(f"content (the new text for the old_text span) is required for 'patch' action. "
@@ -171,30 +166,36 @@ def _build_memory_governance():
     """Build the Fork policy service against the active profile path."""
     from fork_features.memory_audit import MemoryAuditSink
     from fork_features.memory_governance import MemoryGovernance
-    from tools.memory_tool_store import _read_failed_error
+    from tools.memory_tool_store import _disk_text, _final_entries, _read_failed_error
 
     return MemoryGovernance(
         MemoryAuditSink(
             get_memory_dir(),
-            read_entries=MemoryStore.read_entries,
+            read_entries_checked=MemoryStore.read_entries_checked,
         ),
         read_failed_error=_read_failed_error,
+        disk_text=_disk_text,
+        final_entries=_final_entries,
     )
 
 
+# Whole-entry replace is accepted only by pinned, governed legacy replay.
 _BG_DELETE_ACTIONS = ("replace", "remove", "patch")
 
 
+
 def destructive_ops(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """The replace/remove ops of a staged memory payload, single-op or batch shape."""
-    ops = (payload.get("operations") or []) if payload.get("action") == "batch" else [payload]
-    return [op for op in ops if (op or {}).get("action") in _BG_DELETE_ACTIONS]
+    """Find existing-entry edits in a single or batch memory payload."""
+    ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
+    if not isinstance(ops, list):
+        return []
+    return [op for op in ops if isinstance(op, dict) and op.get("action") in _BG_DELETE_ACTIONS]
 
 
 def _background_delete_gate(store, action, operations, target="memory", content=None,
                             old_text=None, governance=None) -> Optional[str]:
     """Fail-closed operation gate for unattended background-review forks (#105921): ``add``
-    stays available (it is all any review prompt asks for), while ``patch``/``remove`` —
+    stays available (subject to the normal write gate), while ``patch``/``remove`` —
     single or inside a batch — are never applied unattended. The op is staged in the pending
     store instead of merely denied: the fork's own review summary is never published back, so
     a plain denial would drop the consolidation request with no surfacing path at all. A
@@ -214,7 +215,7 @@ def _background_delete_gate(store, action, operations, target="memory", content=
     try:
         if (unmatched := _pin_matched_entries(store, payload)) is not None:
             return unmatched
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         FAILURE_CLASS.set("staged")
         record = wa.stage_write(
             wa.MEMORY, payload,
@@ -235,25 +236,29 @@ def _background_delete_gate(store, action, operations, target="memory", content=
             "batch); 'add' is still available.", success=False)
 
 
-def memory_tool(action: str = None, target: str = "memory", content: str = None, old_text: str = None,
-                reason: str = None, evidence: str = None, change_type: str = None,
-                deletion_type: str = None, loss_note: str = None, related_skill: str = None,
-                new_text: str = None, operations: Optional[List[Dict[str, Any]]] = None,
-                store: Optional[MemoryStore] = None) -> str:
+def memory_tool(action: str | None = None, target: str = "memory", content: str | None = None, old_text: str | None = None,
+                new_text: str | None = None, operations: Optional[list[dict[str, Any]]] = None,
+                store: Optional[MemoryStore] = None, *, reason: str | None = None, evidence: str | None = None,
+                change_type: str | None = None, deletion_type: str | None = None,
+                loss_note: str | None = None, related_skill: str | None = None) -> str:
     """Tool entry point; returns a JSON string. Single op (action + content/old_text)
     or batch (``operations``, atomic against the final budget). ``new_text``
     aliases ``content``."""
-    if store is None:
+    if store is None or not host_feature_enabled("builtin_memory"):
         return tool_error("Memory is not available. It may be disabled in config or this environment.", success=False)
     token = FAILURE_CLASS.set("other")
     try:
-        outcome, result = _memory_tool(action, target, content, old_text, new_text, operations, store,
-                                        reason, evidence, change_type, deletion_type, loss_note, related_skill)
+        outcome, result = _memory_tool(
+            action, target, content, old_text, new_text, operations, store,
+            {"reason": reason, "evidence": evidence, "change_type": change_type,
+             "deletion_type": deletion_type, "loss_note": loss_note, "related_skill": related_skill},
+        )
         failure_class = "none" if outcome == "success" else FAILURE_CLASS.get()
     finally:
         FAILURE_CLASS.reset(token)
-    from hermes_cli.observability.shared_metrics_loop import record_builtin_memory_call
-    record_builtin_memory_call(action, operations, outcome=outcome, failure_class=failure_class)
+    if action != "history":  # not a memory write or consolidation attempt
+        from hermes_cli.observability.shared_metrics_loop import record_builtin_memory_call
+        record_builtin_memory_call(action, operations, outcome=outcome, failure_class=failure_class)
     return result
 
 
@@ -266,68 +271,54 @@ def _invalid(message: str) -> tuple[str, str]:
     return "rejected", tool_error(message, success=False)
 
 
-def _memory_tool(action, target, content, old_text, new_text, operations, store,
-                 reason=None, evidence=None, change_type=None, deletion_type=None,
-                 loss_note=None, related_skill=None) -> tuple[str, str]:
-    """``(outcome, result_json)``: ``rejected`` when refused or held before touching the store."""
-    # An omitted optional string can arrive as "" (#90468): let the new_text alias fill it.
+def _memory_tool(action, target, content, old_text, new_text, operations, store, metadata) -> tuple[str, str]:
+    """Return the result plus its observability outcome."""
     if not content and new_text:
         content = new_text
-    target_error = _memory_target_error(store, target, operations)
-    if target_error is not None:
+    if target_error := _memory_target_error(store, target, operations):
         return "rejected", json.dumps(target_error)
     governance = _build_memory_governance()
     if action == "history":
+        if operations:
+            return _invalid("History is read-only; do not combine it with operations.")
+        if old_text is not None and not isinstance(old_text, str):
+            return _invalid("old_text must be a string.")
         return _applied(governance.history(store, target, old_text or ""))
+    if operations is not None and not isinstance(operations, list):
+        return _invalid("operations must be a list of {action, content?, old_text?, reason, evidence} objects.")
     if operations:
-        if not isinstance(operations, list):
-            return _invalid("operations must be a list of {action, content?, old_text?} objects.")
-        normalized_aliases = []
-        for raw_operation in operations:
-            operation_alias = dict(raw_operation or {})
-            if operation_alias.get("content") is None and operation_alias.get("new_text") is not None:
-                operation_alias["content"] = operation_alias["new_text"]
-            normalized_aliases.append(operation_alias)
         try:
-            governed_operations = governance.normalize_operations(normalized_aliases)
+            governed = governance.normalize_operations(operations, legacy_replace=False)
         except ValueError as exc:
             return _invalid(str(exc))
-        denied = _background_delete_gate(store, action, governed_operations, target)
+        denied = (_background_delete_gate(store, action, governed, target)
+                  or _apply_write_gate(store, "batch", target, None, None, operations=governed))
         if denied is not None:
             return "rejected", denied
-        gate_result = _apply_write_gate(store, "batch", target, None, None, operations=governed_operations)
-        if gate_result is not None:
-            return "rejected", gate_result
-        return _applied(governance.apply(store, target, governed_operations, batch=True))
-    if not action and not operations:
+        return _applied(governance.apply(store, target, governed, batch=True))
+    if not action:
         return _invalid(
-            "Missing required parameter: provide 'action' (add/replace/patch/remove/history) "
-            "or 'operations' (batch list). Got neither."
+            "Missing required parameter: 'operations', a list of {action: add/patch/remove, "
+            "content?, old_text?, reason, evidence} changes; a single change is a one-item list."
         )
-    if action not in {"add", "replace", "patch", "remove"}:
-        return _invalid(f"Unknown action '{action}'. Use: add, replace, patch, remove, history")
-    invalid = _validate_single_op(store, action, target, content, old_text)
-    if invalid is not None:
+    if action == "replace":
+        return _invalid(REPLACE_REMOVED)
+    if action not in ("add", "patch", "remove"):
+        return _invalid(f"Unknown action '{action}'. Use: add, patch, remove, history")
+    if invalid := _validate_single_op(store, action, target, content, old_text):
         return "rejected", invalid
-    operation = {
-        "action": action, "content": content, "old_text": old_text, "reason": reason,
-        "evidence": evidence, "change_type": change_type, "deletion_type": deletion_type,
-        "loss_note": loss_note, "related_skill": related_skill,
-    }
     try:
-        operation = governance.normalize_operation(operation)
+        operation = governance.normalize_operation(
+            {"action": action, "content": content, "old_text": old_text, **metadata},
+            legacy_replace=False,
+        )
     except ValueError as exc:
         return _invalid(str(exc))
-    denied = _background_delete_gate(
-        store, action, None, target, content, old_text, governance=governance.metadata(operation),
-    )
+    extra = governance.metadata(operation)
+    denied = (_background_delete_gate(store, action, None, target, content, old_text, governance=extra)
+              or _apply_write_gate(store, action, target, content, old_text, governance=extra))
     if denied is not None:
         return "rejected", denied
-    gate_result = _apply_write_gate(
-        store, action, target, content, old_text, governance=governance.metadata(operation),
-    )
-    if gate_result is not None:
-        return "rejected", gate_result
     return _applied(governance.apply(store, target, [operation]))
 
 
@@ -348,7 +339,10 @@ def get_builtin_memory_config(config: Optional[dict[str, Any]] = None) -> dict[s
 def get_builtin_memory_store_flags(config: Optional[dict[str, Any]] = None) -> tuple[bool, bool]:
     """Return ``(memory_enabled, user_profile_enabled)`` from resolved config."""
     section = get_builtin_memory_config(config)
-    return tuple(is_truthy_value(section.get(k), default=True) for k in ("memory_enabled", "user_profile_enabled"))
+    return (
+        is_truthy_value(section.get("memory_enabled"), default=True),
+        is_truthy_value(section.get("user_profile_enabled"), default=True),
+    )
 
 
 @no_cache_check_fn
@@ -397,6 +391,8 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     replace/remove applies to exactly its pinned ``matched_entry`` or is refused; a record
     staged before pinning has no verifiable target, so it is refused rather than replayed by
     old_text (which could hit a newer entry the approver never saw)."""
+    if not host_feature_enabled("builtin_memory"):
+        return {"success": False, "error": "Memory is not available to a hosted agent."}
     action, target = payload.get("action"), payload.get("target")
     target_error = _memory_target_error(store, target, payload.get("operations"))
     if target_error is not None:
@@ -404,36 +400,21 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     if any(not op.get("matched_entry") for op in destructive_ops(payload)):
         return {"success": False, "error": "This destructive pending write predates entry pinning and cannot be "
                                            "verified; nothing was applied. Reject it and recreate the change."}
-    if action == "batch":
-        return _build_memory_governance().apply(
-            store, target, payload.get("operations") or [], batch=True,
-        )
-    if action in {"add", "replace", "patch", "remove"}:
-        operation = {
-            key: payload.get(key)
-            for key in (
-                "action", "content", "old_text", "reason", "evidence",
-                "change_type", "deletion_type", "loss_note", "related_skill", "matched_entry",
-            )
-        }
-        return _build_memory_governance().apply(store, target, [operation])
-    return {"success": False, "error": f"Unknown staged action '{action}'."}
+    governance = _build_memory_governance()
+    batch = action == "batch"
+    if not batch and action not in _GATE_DETAILS:
+        return {"success": False, "error": f"Unknown staged action '{action}'."}
+    operations = payload.get("operations") if batch else [payload]
+    try:
+        operations = governance.normalize_operations(operations, legacy_replace=True)
+    except ValueError as exc:
+        return {"success": False, "error": (
+            f"Pending write lacks valid audit data: {exc} Nothing was applied. "
+            "Reject it and recreate the proposal with complete audit metadata.")}
+    return governance.apply(store, target, operations, batch=batch)
 
-
-from fork_features.memory_governance import build_memory_schema
 
 MEMORY_SCHEMA = build_memory_schema()
-_memory_properties = MEMORY_SCHEMA["parameters"]["properties"]
-_memory_properties["new_text"] = {
-    "type": "string",
-    "description": "Alias for content; content wins when both are supplied.",
-}
-_ops = _memory_properties.get("operations", {}).get("items", {}).get("properties")
-if isinstance(_ops, dict):
-    _ops["new_text"] = {
-        "type": "string",
-        "description": "Alias for content in a batch operation.",
-    }
 
 
 # Schema text when only one built-in store is enabled: (target description, TARGETS replacement).
@@ -469,10 +450,11 @@ registry.register(
     schema=MEMORY_SCHEMA,
     handler=lambda args, **kw: memory_tool(
         action=args.get("action", ""), target=args.get("target"), store=kw.get("store"),
-        **{k: args.get(k) for k in (
-            "content", "old_text", "new_text", "operations",
-            "reason", "evidence", "change_type", "deletion_type", "loss_note", "related_skill",
-        )}),
+        **{k: args.get(k) for k in ("content", "old_text", "new_text", "operations")},
+        **forwarded_memory_kwargs(args)),
     check_fn=check_memory_requirements,
     emoji="🧠",
+    # Flat single-op shape from old transcripts; memory_tool words its own missing-field errors.
+    compat_args=("content", "new_text", *GOVERNANCE_METADATA_FIELDS),
+    self_checked_args=("target",),
     dynamic_schema_overrides=_build_memory_schema_overrides)

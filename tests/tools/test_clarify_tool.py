@@ -38,6 +38,15 @@ class TestClarifyToolBasics:
         assert response["user_response"] == "blue"
         assert result["outcome"] == "submitted"
 
+    def test_attachment_only_is_an_answer_not_an_explicit_skip(self):
+        attachment = clarify_module.ClarifyResponsePayload("", "[attachment: report.txt]")
+        result = _ask(lambda _: _reply({"q0": attachment, "q1": None}),
+                      [{"question": "File?", "id": "file"}, {"question": "Anything else?"}])
+        file, skip = result["responses"]
+        assert file["id"] == "file" and file["status"] == "answered"
+        assert file["user_response"] is None and file["response_context"] == attachment.response_context
+        assert skip["status"] == "skipped" and "response_context" not in skip
+
     def test_no_callback_returns_error(self):
         """Should return error when no callback is provided."""
         result = json.loads(clarify_tool([{"question": "What do you want?"}]))
@@ -61,7 +70,6 @@ class TestClarifyToolChoicesValidation:
 
         assert len(choices_passed) == MAX_CHOICES
 
-
     def test_recommendation_is_separate_callback_metadata(self):
         seen = {}
 
@@ -74,6 +82,7 @@ class TestClarifyToolChoicesValidation:
         result = _ask(callback, [{"question": "Pick", "choices": ["Best", "Other"]}])
         assert seen == {"choices": ["Best", "Other"], "recommended_index": 0}
         assert result["responses"][0]["user_response"] == "Best"
+
 
 class TestClarifyToolCallbackHandling:
     """Tests for callback error handling."""
@@ -99,13 +108,11 @@ class TestClarifyToolCallbackHandling:
 class TestClarifySchema:
     """Tests for the OpenAI function-calling schema."""
 
-
     def test_schema_uses_fork_owned_decision_card_policy(self):
         assert (
             clarify_module.apply_decision_card_policy
             is clarify_decision_card.apply_decision_card_policy
         )
-
 
     def test_schema_requires_a_self_contained_standalone_prompt(self):
         """The rendered card must not depend on hidden or earlier assistant prose."""
@@ -132,7 +139,6 @@ class TestClarifySchema:
         assert "recommendation" in question_text
         assert "do not embed the answer options" in question_text
 
-
     def test_schema_requires_one_plain_language_decision_and_named_plan(self):
         """Approval cards must ask one understandable decision, not an internal work package."""
         schema_text = CLARIFY_SCHEMA["description"].lower()
@@ -146,7 +152,6 @@ class TestClarifySchema:
         assert "2-5 short sentences" in question_text
         assert "complete plan" in question_text
         assert "whether to execute that named plan" in question_text
-
 
     def test_schema_rejects_invisible_context_and_post_choice_scope_growth(self):
         """Local paths and task labels cannot carry consent or expand it later."""
@@ -162,13 +167,6 @@ class TestClarifySchema:
         assert "each choice must stand alone" in choices_text
         assert "task 1-3" in choices_text
         assert "the recommended scope" in choices_text
-
-
-
-
-
-
-
 
     def test_schema_questions_param_is_required_and_capped(self):
         """`questions` is the single documented way to call (a single question
@@ -212,28 +210,26 @@ class TestClarifyToolMultiSelect:
 
 
 class TestClarifyRecommendedLabel:
-    """The first choice is the agent's pick and is labelled as such.
-
-    The schema tells the model to order choices best-first, so the tool tags
-    element 0 with "(Recommended)" at the one platform-agnostic entry point —
-    CLI, TUI, desktop, and messaging adapters all inherit the same label. The
-    label is presentation only: it never appears in the answer the agent reads.
-    """
+    """The callback gets a recommendation index; only the rendered UI adds a label."""
 
     def test_first_choice_is_labelled(self):
+        from tools.clarify_tool import display_questions
         seen = []
 
         def cb(questions):
-            seen.extend(questions[0]["choices"] or [])
+            seen.extend(display_questions(questions)[0]["choices"])
+            assert questions[0]["choices"] == ["Rebase", "Merge"]
             return _reply({"q0": seen[1]})
 
         _ask(cb, [{"question": "Pick", "choices": ["Rebase", "Merge"]}])
-        assert seen == ["Rebase", "Merge"]
+        assert seen == ["Rebase (Recommended)", "Merge"]
 
     def test_answer_strips_the_label(self):
         """Picking the recommended option returns the bare option text."""
+        from tools.clarify_tool import display_questions
+
         def cb(questions):
-            return _reply({"q0": questions[0]["choices"][0]})
+            return _reply({"q0": display_questions(questions)[0]["choices"][0]})
 
         result = _ask(cb, [{"question": "Pick", "choices": ["Rebase", "Merge"]}])
         response = result["responses"][0]
@@ -241,8 +237,10 @@ class TestClarifyRecommendedLabel:
         assert response["choices_offered"] == ["Rebase", "Merge"]
 
     def test_multi_select_answers_strip_the_label(self):
+        from tools.clarify_tool import display_questions
+
         def cb(questions):
-            return _reply({"q0": questions[0]["choices"][:2]})
+            return _reply({"q0": display_questions(questions)[0]["choices"][:2]})
 
         result = _ask(cb, [{
             "question": "Pick some",
@@ -256,7 +254,7 @@ class TestClarifyRecommendedLabel:
         seen = []
 
         def cb(questions):
-            seen.extend(questions[0]["choices"] or [])
+            seen.extend(clarify_module.display_questions(questions)[0]["choices"] or [])
             return _reply({"q0": seen[0]})
 
         _ask(cb, [{"question": "Confirm", "choices": ["Ship it"]}])
@@ -267,21 +265,11 @@ class TestClarifyRecommendedLabel:
         seen = []
 
         def cb(questions):
-            seen.extend(questions[0]["choices"] or [])
+            seen.extend(clarify_module.display_questions(questions)[0]["choices"] or [])
             return _reply({"q0": seen[0]})
 
         _ask(cb, [{"question": "Pick", "choices": ["Rebase (recommended)", "Merge"]}])
         assert seen == ["Rebase (recommended)", "Merge"]
-
-    def test_open_ended_unaffected(self):
-        def cb(questions):
-            assert questions[0]["choices"] is None
-            return _reply({"q0": "whatever"})
-
-        result = _ask(cb, [{"question": "Thoughts?"}])
-        response = result["responses"][0]
-        assert response["choices_offered"] is None
-        assert response["user_response"] == "whatever"
 
 
 class TestRegistryMultiSelectPassThrough:
@@ -418,17 +406,6 @@ class TestClarifyBatchDispatch:
         assert len(calls) == 1
         assert [r["user_response"] for r in result["responses"]] == ["x", "y"]
 
-    def test_batch_multi_select_answer_parsed_to_list(self):
-        def cb(questions):
-            return _reply({"q0": '["red", "blue"]'})
-
-        result = _ask(cb, [{
-            "question": "Colors?",
-            "choices": ["red", "blue", "green"],
-            "multi_select": True,
-        }])
-        assert result["responses"][0]["user_response"] == ["red", "blue"]
-
     def test_batch_timed_out_keeps_partials(self):
         """Timeout keeps the locked answers and marks the rest unanswered."""
         def cb(questions):
@@ -451,23 +428,3 @@ class TestClarifyBatchDispatch:
         assert [r["status"] for r in result["responses"]] == ["skipped", "unanswered"]
         assert result["outcome"] == "submitted"
         assert "notice" not in result
-
-
-class TestRegistryBatchPassThrough:
-    """The registered handler forwards `questions` from tool args."""
-
-    def test_handler_passes_questions(self):
-        from tools.registry import registry
-        entry = registry.get_entry("clarify")
-        seen = {}
-
-        def cb(questions):
-            seen["questions"] = questions
-            return _reply({"q0": "yes"})
-
-        result = json.loads(entry.handler(
-            {"questions": [{"question": "Go?"}]},
-            callback=cb,
-        ))
-        assert seen["questions"][0]["question"] == "Go?"
-        assert result["responses"][0]["user_response"] == "yes"

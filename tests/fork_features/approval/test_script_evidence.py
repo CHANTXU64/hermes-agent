@@ -590,7 +590,7 @@ def test_recognizes_supported_api_aliases_only(tmp_path):
 import hermes_tools as ht
 from importlib.util import spec_from_file_location as load_spec
 from runpy import run_path as execute_path
-ht.terminal("python {str(terminal_script)}")
+ht.terminal("python {terminal_script!s}")
 load_spec("loader", {str(loader_script)!r})
 execute_path({str(loader_script)!r})
 """
@@ -620,9 +620,9 @@ class service:
 
 from hermes_tools import terminal as trusted_terminal
 trusted_terminal = lambda command: command
-terminal("python {str(fake)}")
+terminal("python {fake!s}")
 service().run_path({str(fake)!r})
-trusted_terminal("python {str(fake)}")
+trusted_terminal("python {fake!s}")
 """
 
     evidence = collect_direct_script_evidence(

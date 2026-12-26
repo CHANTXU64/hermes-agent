@@ -33,7 +33,7 @@ async def test_successful_transcription_uses_the_official_plain_quote(text):
         raise AssertionError("A successful transcript must not use fallback")
 
     result = await GatewayInboundTranscriptionMixin()._transcribe_one_clip("voice.ogg", primary, fallback)
-    assert result == (text, f'"{text}"')
+    assert result == (text, f'"{text}"\n[User sent audio: {Path.cwd() / "voice.ogg"}]')
     assert primary_calls == [("voice.ogg", None, "gateway")]
     assert fallback_calls == []
 
@@ -61,7 +61,7 @@ async def test_configured_failure_keeps_the_existing_local_fallback():
     result = await GatewayInboundTranscriptionMixin()._transcribe_one_clip(
         "voice.ogg", lambda *_: {"success": False, "error": "unavailable"}, fallback,
     )
-    assert result == ("recovered", '"recovered"')
+    assert result == ("recovered", f'"recovered"\n[User sent audio: {Path.cwd() / "voice.ogg"}]')
     assert calls == ["voice.ogg"]
 
 

@@ -11,7 +11,6 @@ import pytest
 
 
 
-import copy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -19,9 +18,11 @@ from unittest.mock import MagicMock, patch
 
 from agent.context_compressor import SUMMARY_PREFIX, _DB_PERSISTED_MARKER
 from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 import run_agent
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from fork_features.request_fork import FrozenRequest
 
 
@@ -33,6 +34,8 @@ def _frozen_request(messages, tools):
     )
 
 
+
+
 # ---------------------------------------------------------------------------
 # Fast backoff for compression retry tests
 # ---------------------------------------------------------------------------
@@ -40,13 +43,10 @@ def _frozen_request(messages, tools):
 
 @pytest.fixture(autouse=True)
 def _no_compression_sleep(monkeypatch):
-    """Short-circuit the 2s time.sleep between compression retries.
-
-    Production code has ``time.sleep(2)`` in multiple places after a 413/context
-    compression, for rate-limit smoothing. Tests assert behavior, not timing.
-    """
+    """Zero every sleep and the compression-retry pause; tests assert behavior, not timing."""
     import time as _time
     monkeypatch.setattr(_time, "sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.turn_interrupt_exit.COMPRESSION_RETRY_PAUSE_S", 0)
     from agent import retry_utils as _retry_utils
     monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 0.0)
 
@@ -92,8 +92,8 @@ def _make_413_error(*, use_status_code=True, message="Request entity too large")
 
 def _new_test_agent():
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         a = AIAgent(
@@ -190,9 +190,8 @@ class TestHTTP413Compression:
             result = agent.run_conversation("hello", conversation_history=prefill)
 
         mock_compress.assert_called_once()
-        overflow_kwargs = mock_compress.call_args.kwargs
-        assert overflow_kwargs["request_fork"] is None
         assert result["completed"] is True
+        assert mock_compress.call_args.kwargs.get("request_fork") is None
         assert result["final_response"] == "Success after compression"
 
 
@@ -863,12 +862,10 @@ class TestPreflightCompression:
 
         assert result["completed"] is True
         assert mock_compress.call_count >= 1, "pre-API compression never ran"
-        # This fixture is Chat Completions, which is intentionally outside the
-        # provider-native Request Fork scope. The test only owns status-policy
-        # behavior; Codex provider-ready snapshots are covered separately.
         assert not any(
             "Pre-API compression" in msg for _ev, msg in status_messages
         )
+
 
     def test_preflight_compresses_oversized_history(self, agent):
         """When loaded history exceeds the model's context threshold, compress before API call."""
@@ -1027,6 +1024,8 @@ class TestPreflightCompression:
         agent.compression_enabled = True
         agent.context_compressor.context_length = 200_000
         agent.context_compressor.threshold_tokens = 100_000
+        # Isolate the estimate-vs-real-usage preflight gate from a turn-end prepared pass.
+        agent.context_compressor.prepared_compaction = None
 
         big_history = []
         for i in range(20):
@@ -1488,27 +1487,27 @@ class TestPreflightCompression:
         idle or threshold preflight can summarize the opaque checkpoint using its
         ciphertext-sized rough estimate.
         """
-        db_path = tmp_path / "state.db"
         session_id = "restored-native-checkpoint"
         checkpoint = {
             "type": "compaction",
             "encrypted_content": "opaque-checkpoint",
             "_issuer_kind": "codex_backend",
         }
-        db = SessionDB(db_path=db_path)
-        db.create_session(session_id, source="test")
-        db.append_message(session_id, "user", "before restart")
-        db.append_message(
-            session_id,
-            "assistant",
-            "checkpoint captured",
-            codex_reasoning_items=[checkpoint],
-        )
-        db.close()
+        with open_persistence(profile_scope(home=tmp_path)) as store:
+            seed_session(store, session_id, "test")
+            seed_messages(
+                store,
+                session_id,
+                {"role": "user", "content": "before restart"},
+                {
+                    "role": "assistant",
+                    "content": "checkpoint captured",
+                    "codex_reasoning_items": [checkpoint],
+                },
+            )
 
-        reopened = SessionDB(db_path=db_path)
-        history = reopened.get_messages_as_conversation(session_id)
-        reopened.close()
+        with open_persistence(profile_scope(home=tmp_path)) as reopened:
+            history = conversation(reopened, session_id)
         assert history[-1]["codex_reasoning_items"] == [checkpoint]
 
         agent: Any = _new_test_agent()
@@ -1601,7 +1600,7 @@ class TestPreflightCompression:
         assert first["final_response"] == "first"
         assert second["final_response"] == "second"
         assert compress.call_count == 0
-        assert agent._compression_request_fork_pending is False
+        assert agent._compression_request_fork_pending is None
 
 
 class TestToolResultPreflightCompression:
@@ -1631,7 +1630,7 @@ class TestToolResultPreflightCompression:
         large_result = "x" * 100_000
 
         with (
-            patch("model_tools.handle_function_call", return_value=large_result),
+            patch("tools.calls.handle_function_call", return_value=large_result),
             patch.object(agent, "_compress_context") as mock_compress,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
@@ -1645,288 +1644,62 @@ class TestToolResultPreflightCompression:
         mock_compress.assert_called_once()
         assert result["completed"] is True
 
-    def test_large_tool_result_codex_compression_waits_for_prepared_parent(
-        self, agent
-    ):
-        """Mid-turn Codex pressure freezes the real provider-ready parent."""
-        agent.compression_enabled = True
-        agent.context_compressor.context_length = 200_000
-        agent.context_compressor.threshold_tokens = 130_000
-        agent.context_compressor.last_prompt_tokens = 1_000
-        agent.context_compressor.last_completion_tokens = 100
-        agent.model = "gpt-5.6-sol"
+    def _run_codex_post_tool(self, agent, *, freeze_available):
+        from fork_features.request_fork import wire
+
+        agent.model = "gpt-5.4"
         agent.provider = "openai-codex"
         agent.api_mode = "codex_responses"
         agent.base_url = "https://chatgpt.com/backend-api/codex"
         agent._disable_streaming = True
-
-        tool_resp = SimpleNamespace(
-            output=[
-                SimpleNamespace(
-                    type="function_call",
-                    id="fc_1",
-                    call_id="tc1",
-                    name="web_search",
-                    arguments='{"query":"test"}',
-                )
-            ],
-            usage=SimpleNamespace(
-                input_tokens=1_000,
-                output_tokens=100,
-                total_tokens=1_100,
-            ),
-            status="completed",
-            model=agent.model,
-        )
-        ok_resp = SimpleNamespace(
-            output=[
-                SimpleNamespace(
-                    type="message",
-                    status="completed",
-                    phase="final_answer",
-                    content=[
-                        SimpleNamespace(
-                            type="output_text",
-                            text="Done after request-fork-aware compression",
-                        )
-                    ],
-                )
-            ],
-            usage=SimpleNamespace(
-                input_tokens=40_000,
-                output_tokens=100,
-                total_tokens=40_100,
-            ),
-            status="completed",
-            model=agent.model,
-        )
-        responses = iter([tool_resp, ok_resp])
-        dispatched = []
-
-        def _perform_api_call(api_kwargs):
-            dispatched.append(copy.deepcopy(api_kwargs))
-            return next(responses)
-
-        def _estimate(messages, *_args, **_kwargs):
-            if any(
-                isinstance(message, dict)
-                and message.get("role") == "tool"
-                and len(str(message.get("content") or "")) >= 100_000
-                for message in messages
-            ):
-                return 150_000
-            if any(
-                isinstance(message, dict)
-                and SUMMARY_PREFIX in str(message.get("content") or "")
-                for message in messages
-            ):
-                return 40_000
-            return 1_000
-
-        with (
-            patch(
-                "agent.turn_context.estimate_request_tokens_rough",
-                return_value=1_000,
-            ),
-            patch(
-                "agent.model_metadata.estimate_messages_tokens_rough",
-                side_effect=_estimate,
-            ),
-            patch(
-                "agent.model_metadata.estimate_messages_tokens_rough",
-                side_effect=_estimate,
-            ),
-            patch(
-                "agent.codex_responses_adapter.estimate_native_responses_preflight_tokens",
-                return_value=None,
-            ),
-            patch("model_tools.handle_function_call", return_value="x" * 100_000),
-            patch(
-                "hermes_cli.lifecycle.has_hook",
-                side_effect=lambda name: name == "on_compression_start",
-            ),
-            patch.object(
-                agent.context_compressor,
-                "should_defer_preflight_to_real_usage",
-                return_value=False,
-            ),
-            patch.object(
-                agent,
-                "_interruptible_api_call",
-                side_effect=_perform_api_call,
-            ),
-            patch.object(agent, "_compress_context") as mock_compress,
-            patch.object(agent, "_persist_session"),
-            patch.object(agent, "_save_trajectory"),
-            patch.object(agent, "_cleanup_task_resources"),
-        ):
-            mock_compress.return_value = (
-                [
-                    {
-                        "role": "user",
-                        "content": f"{SUMMARY_PREFIX}\nPrevious conversation",
-                    }
-                ],
-                "compressed prompt",
-            )
-            result = agent.run_conversation("hello")
-
-        mock_compress.assert_called_once()
-        frozen = mock_compress.call_args.kwargs["request_fork"]
-        assert isinstance(frozen, FrozenRequest)
-        assert frozen.fidelity == "prepared_parent"
-        frozen_body = frozen.clone_body()
-        assert frozen_body["model"] == agent.model
-        assert isinstance(frozen_body["input"], list)
-        assert any(
-            item.get("type") == "function_call_output"
-            for item in frozen_body["input"]
-            if isinstance(item, dict)
-        )
-        assert any(
-            tool.get("name") == "web_search"
-            for tool in frozen_body["tools"]
-            if isinstance(tool, dict)
-        )
-        assert len(dispatched) == 2
-        assert result["completed"] is True
-        assert result["final_response"] == (
-            "Done after request-fork-aware compression"
-        )
-
-    def test_mid_turn_codex_freeze_unavailable_clears_pending_and_sends_request(
-        self, agent
-    ):
-        """A vanished Fork consumer must not strand or drop the parent request."""
-        agent.compression_enabled = True
         agent.context_compressor.context_length = 200_000
         agent.context_compressor.threshold_tokens = 130_000
-        agent.context_compressor.last_prompt_tokens = 1_000
-        agent.context_compressor.last_completion_tokens = 100
-        agent.model = "gpt-5.6-sol"
-        agent.provider = "openai-codex"
-        agent.api_mode = "codex_responses"
-        agent.base_url = "https://chatgpt.com/backend-api/codex"
-        agent._disable_streaming = True
-
-        tool_resp = SimpleNamespace(
-            output=[
-                SimpleNamespace(
-                    type="function_call",
-                    id="fc_1",
-                    call_id="tc1",
-                    name="web_search",
-                    arguments='{"query":"test"}',
-                )
-            ],
-            usage=SimpleNamespace(
-                input_tokens=1_000,
-                output_tokens=100,
-                total_tokens=1_100,
-            ),
-            status="completed",
-            model=agent.model,
-        )
-        ok_resp = SimpleNamespace(
-            output=[
-                SimpleNamespace(
-                    type="message",
-                    status="completed",
-                    phase="final_answer",
-                    content=[
-                        SimpleNamespace(
-                            type="output_text",
-                            text="Sent without a request Fork",
-                        )
-                    ],
-                )
-            ],
-            usage=SimpleNamespace(
-                input_tokens=150_000,
-                output_tokens=100,
-                total_tokens=150_100,
-            ),
-            status="completed",
-            model=agent.model,
-        )
-        responses = iter([tool_resp, ok_resp])
-        dispatched = []
-
-        def _perform_api_call(api_kwargs):
-            dispatched.append(copy.deepcopy(api_kwargs))
-            return next(responses)
-
-        def _estimate(messages, *_args, **_kwargs):
-            return (
-                150_000
-                if any(
-                    isinstance(message, dict)
-                    and message.get("role") == "tool"
-                    and len(str(message.get("content") or "")) >= 100_000
-                    for message in messages
-                )
-                else 1_000
-            )
-
-        with (
-            patch(
-                "agent.turn_context.estimate_request_tokens_rough",
-                return_value=1_000,
-            ),
-            patch(
-                "agent.model_metadata.estimate_messages_tokens_rough",
-                side_effect=_estimate,
-            ),
-            patch(
-                "agent.model_metadata.estimate_messages_tokens_rough",
-                side_effect=_estimate,
-            ),
-            patch(
-                "agent.codex_responses_adapter.estimate_native_responses_preflight_tokens",
-                return_value=None,
-            ),
-            patch("model_tools.handle_function_call", return_value="x" * 100_000),
-            patch(
-                "hermes_cli.lifecycle.has_hook",
-                side_effect=lambda name: name == "on_compression_start",
-            ),
-            patch(
-                "agent.conversation_loop.freeze_request_for_compression",
-                return_value=None,
-            ) as freeze_request,
-            patch.object(
-                agent.context_compressor,
-                "should_defer_preflight_to_real_usage",
-                return_value=False,
-            ),
-            patch.object(
-                agent,
-                "_interruptible_api_call",
-                side_effect=_perform_api_call,
-            ),
-            patch.object(agent, "_compress_context") as mock_compress,
-            patch.object(agent, "_persist_session"),
-            patch.object(agent, "_save_trajectory"),
-            patch.object(agent, "_cleanup_task_resources"),
-        ):
-            result = agent.run_conversation("hello")
-
-        prepared_parent_calls = [
-            call
-            for call in freeze_request.call_args_list
-            if call.kwargs.get("fidelity") == "prepared_parent"
+        # Use the provider usage anchor, not an obsolete rough-estimator patch.
+        tool = SimpleNamespace(type="function_call", id="fc_1", call_id="tc1",
+                               name="web_search", arguments='{"query":"test"}')
+        reply = SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="Done")])
+        responses = [
+            SimpleNamespace(output=[item], model=agent.model, status="completed",
+                            usage=SimpleNamespace(input_tokens=tokens, output_tokens=10, total_tokens=tokens + 10))
+            for item, tokens in ((tool, 129_990), (reply, 40_000))
         ]
-        assert len(prepared_parent_calls) == 1
-        mock_compress.assert_not_called()
-        assert agent._compression_request_fork_pending is False
-        assert len(dispatched) == 2
-        assert any(
-            item.get("type") == "function_call_output"
-            for item in dispatched[1]["input"]
-            if isinstance(item, dict)
-        )
-        assert result["completed"] is True
-        assert result["final_response"] == "Sent without a request Fork"
+        with (
+            patch("hermes_cli.lifecycle.has_hook", side_effect=lambda name: name == "on_compression_start"),
+            patch.object(wire, "freeze_request_for_compression",
+                         side_effect=wire.freeze_request_for_compression if freeze_available else lambda *_a, **_k: None) as freeze,
+            patch("model_tools.handle_function_call", return_value="x" * 100_000),
+            patch.object(agent, "_interruptible_api_call", side_effect=responses) as send,
+            patch.object(agent, "_compress_context", return_value=(
+                [{"role": "user", "content": f"{SUMMARY_PREFIX}\nPrevious conversation"}], "short prompt",
+            )) as compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+        assert result["completed"] and result["final_response"] == "Done"
+        assert result["api_calls"] == send.call_count == 2
+        assert agent._compression_request_fork_pending is None
+        assert [call.kwargs["fidelity"] for call in freeze.call_args_list] == ["prepared_parent"]
+        return compress, send.call_args.args[0]
+
+    def test_large_tool_result_codex_compression_waits_for_prepared_parent(self, agent):
+        compress, sent = self._run_codex_post_tool(agent, freeze_available=True)
+        compress.assert_called_once()
+        kwargs = compress.call_args.kwargs
+        assert kwargs["trigger"] == "post_tool"
+        frozen = kwargs["request_fork"]
+        assert isinstance(frozen, FrozenRequest) and frozen.fidelity == "prepared_parent"
+        body = frozen.clone_body()
+        assert body["model"] == agent.model
+        assert any(tool.get("name") == "web_search" for tool in body["tools"])
+        assert any(item.get("type") == "function_call_output" for item in body["input"])
+        assert not any(item.get("type") == "function_call_output" for item in sent["input"])
+
+    def test_mid_turn_codex_freeze_unavailable_clears_pending_and_sends_request(self, agent):
+        compress, sent = self._run_codex_post_tool(agent, freeze_available=False)
+        compress.assert_not_called()
+        assert any(item.get("type") == "function_call_output" for item in sent["input"])
 
     def test_mid_turn_retry_compares_fully_assembled_requests(self, agent):
         """API-only context must not make marginal compression look effective."""
@@ -1964,7 +1737,7 @@ class TestToolResultPreflightCompression:
                 "agent.model_metadata.estimate_messages_tokens_rough",
                 side_effect=lambda *_a, **_k: next(assembled_estimates),
             ),
-            patch("model_tools.handle_function_call", return_value="x" * 100_000),
+            patch("tools.calls.handle_function_call", return_value="x" * 100_000),
             patch.object(
                 agent,
                 "_compress_context",

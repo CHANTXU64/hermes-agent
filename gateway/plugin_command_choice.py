@@ -36,14 +36,17 @@ def chat_choices(runner, source, session_key: str):
 
 def _ask_chat(runner, source, session_key, loop, question, labels) -> Optional[str]:
     from gateway.run_turn_runner_clarify_delivery import _clarify_send_then_wait, text_fallback_coro
-    from tools import clarify_gateway
+    from approval import clarify_gateway
     adapter = runner._delivery_adapter_for(source)
     if adapter is None:
         return None
     clarify_id = uuid.uuid4().hex[:10]
     send = dict(chat_id=source.chat_id, question=question, choices=labels, clarify_id=clarify_id,
                 session_key=session_key, metadata=runner._thread_metadata_for_source(source))
-    clarify_gateway.register(clarify_id, session_key, question, labels)
+    from approval.context import prompt_authority
+    # Asked on the command's executor thread: the command's sender is the requester.
+    clarify_gateway.register(clarify_id, session_key, question, labels, authority=prompt_authority(
+        source.user_id or "", source.user_name or "", source.chat_type or ""))
 
     def fallback():
         coro = text_fallback_coro(adapter, **send)
@@ -52,7 +55,9 @@ def _ask_chat(runner, source, session_key, loop, question, labels) -> Optional[s
     response, answered = _clarify_send_then_wait(card, clarify_id=clarify_id, session_key=session_key,
                                                  clarify_mod=clarify_gateway, fallback=fallback)
     if answered:
-        return response
+        from fork_features.clarify_attachment_reply import ClarifyResponsePayload
+        # Plugin choices take only the selected label, not the tool's attachment context.
+        return response.user_response if isinstance(response, ClarifyResponsePayload) else response
     retire = getattr(type(adapter), "retire_clarify_card", None)
     if callable(retire):  # a persistent card must stop looking answerable
         from gateway.run_turn_runner import _clarify_expired_notice
@@ -60,19 +65,21 @@ def _ask_chat(runner, source, session_key, loop, question, labels) -> Optional[s
     return None
 
 
-def viewer_choices(live, session_id: str):
-    """Bind the local-session asker: the ``clarify`` server request to *live*'s attached viewers."""
+def viewer_choices(live, session_id: str, owner: Optional[str] = None):
+    """Bind the local-session asker: the ``clarify`` server request to *live*'s attached viewers, tagged
+    with the running viewer's *owner* token so only its command waiter takes it, never its turn's pump."""
     from hermes_cli.plugin_choices import bind_asker
-    return bind_asker(lambda question, labels: _ask_viewers(live, session_id, question, labels))
+    return bind_asker(lambda question, labels: _ask_viewers(live, session_id, question, labels, owner))
 
 
-def _ask_viewers(live, session_id, question, labels) -> Optional[str]:
+def _ask_viewers(live, session_id, question, labels, owner=None) -> Optional[str]:
     from gateway.session_server_requests import ask_viewer_result
-    from tools.clarify_gateway import get_clarify_timeout
+    from approval.clarify_gateway import get_clarify_timeout
     timeout = get_clarify_timeout()
     result = ask_viewer_result(live.event_stream, session_id, "clarify",
                                {"questions": [{"qid": "q0", "question": question, "choices": labels,
-                                               "multi_select": False}]},
+                                               "multi_select": False}],
+                                **({"owner": owner} if owner else {})},
                                timeout=timeout if timeout > 0 else None, qids=["q0"])
     answer = ((result or {}).get("answers") or {}).get("q0")
     return answer if isinstance(answer, str) else None

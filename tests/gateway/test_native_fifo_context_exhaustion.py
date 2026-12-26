@@ -12,12 +12,12 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from gateway.session_authority import SessionAuthority, initialize_session_authority
+from gateway.session_authority import SessionAuthority, admission_row, initialize_session_authority
 from gateway.session_contract import SessionRef
 from gateway.session_ingress_context import native_callback
 from hermes_constants import get_hermes_home
-from hermes_state_runtime import list_session_admissions
 from plugins.platforms.discord.adapter import DiscordAdapter
+from persistence_assembly import close_stores_under
 
 _REAL_SCHEDULE = SessionAuthority._schedule  # the fixture parks scheduling; races restore it
 
@@ -42,7 +42,7 @@ async def native(monkeypatch):
     finally:
         from gateway.session_runtime_workers import mutation_tasks
         await asyncio.gather(*mutation_tasks(authority))
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
 
 
 async def _admit(native, text, event=None):
@@ -52,9 +52,98 @@ async def _admit(native, text, event=None):
 
 
 @pytest.mark.asyncio
+async def test_exhaustion_recovery_is_durable_before_native_fifo_claim(native, monkeypatch):
+    from hermes_cli import plugins
+    from gateway.session_results import execution_result
+    from tests.fixtures.storage_read import transcript_rows
+
+    runner, authority = native.runner, native.authority
+    _, opening = await _admit(native, "exhausted")
+    _, followup = await _admit(native, "queued")
+    old = opening.ref.session_id
+    manager = plugins.PluginManager()
+    callbacks, executed = [], []
+    marker = "resume the long task from its checkpoint"
+
+    def restore(old_session_id, new_session_id, reason, platform):
+        callbacks.append(("restore", old_session_id, new_session_id, reason, platform,
+                          authority.sessions[new_session_id].claim_gate.locked()))
+        return {"source": "fifo-probe", "context": marker}
+
+    def complete(old_session_id, new_session_id, outcome, persistent_context_source):
+        rows = transcript_rows(authority.persistence, new_session_id)
+        callbacks.append(("complete", old_session_id, new_session_id, outcome, persistent_context_source,
+                          authority.sessions[new_session_id].claim_gate.locked(), rows))
+
+    context = plugins.PluginContext(plugins.PluginManifest(name="fifo-probe"), manager)
+    context.register_hook("on_session_reset", restore)
+    context.register_hook("on_session_reset_complete", complete)
+    monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+
+    async def turn(event, source, session_key, run_generation):
+        entry = runner.session_store.lookup_by_session_key(session_key)
+        captured = execution_result.get()
+        assert captured is not None
+        if event.text == "exhausted":
+            result = {"failed": True, "compression_exhausted": True, "messages": []}
+            captured["result"] = result
+            await runner._hmwa_compression_exhaustion_reset(result, "context exhausted", entry, session_key, source)
+        else:
+            executed.append((entry.session_id, await runner.async_session_store.load_transcript(entry.session_id)))
+            captured["result"] = {"final_response": "reply", "messages": []}
+        return "reply"
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+    await authority._drain(opening.ref)
+    entry = runner.session_store.get_or_create_session(native.source)
+    new = entry.session_id
+    assert old != new
+    fresh = SessionRef(authority.profile_id, new)
+    if new in authority.sessions:
+        assert not authority.sessions[new].claim_gate.locked()
+        await authority._drain(fresh)
+    assert [x[0] for x in callbacks] == ["restore", "complete"]
+    assert callbacks[0] == ("restore", old, new, "compression_exhausted", "discord", True)
+    assert callbacks[1][:6] == ("complete", old, new, "persisted", "fifo-probe", True)
+    rows = callbacks[1][-1]
+    assert len(rows) == 1 and rows[0]["role"] == "user" and rows[0]["display_kind"] == "hidden"
+    assert marker in rows[0]["content"]
+    assert len(executed) == 1 and executed[0][0] == new
+    assert executed[0][1][0]["content"] == rows[0]["content"]
+    receipt = authority.persistence.admissions.get(admission_id=followup.admission_id)
+    assert receipt is not None and receipt.status == "terminal"
+
+
+@pytest.mark.asyncio
+async def test_manual_new_keeps_official_hook_but_does_not_recover_context(native, monkeypatch):
+    from hermes_cli import plugins
+
+    runner = native.runner
+    old = runner.session_store.get_or_create_session(native.source).session_id
+    manager = plugins.PluginManager()
+    context = plugins.PluginContext(plugins.PluginManifest(name="new-probe"), manager)
+    callbacks = []
+
+    def reset(old_session_id, new_session_id, reason):
+        callbacks.append((old_session_id, new_session_id, reason))
+        return {"source": "new-probe", "context": "must not cross an explicit /new"}
+
+    context.register_hook("on_session_reset", reset)
+    context.register_hook("on_session_reset_complete", lambda: callbacks.append("complete"))
+    monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+
+    await runner._handle_reset_command(MessageEvent(text="/new", source=native.source, message_id="new"))
+
+    new = runner.session_store.get_or_create_session(native.source).session_id
+    assert new != old
+    assert callbacks == [(old, new, "new_session")]
+    assert await runner.async_session_store.load_transcript(new) == []
+
+
+@pytest.mark.asyncio
 async def test_exhaustion_reset_runs_queued_native_messages_on_the_fresh_session(native, monkeypatch):
     from gateway.session_results import execution_result
-    runner, authority, db = native.runner, native.authority, native.authority.db
+    runner, authority, db = native.runner, native.authority, native.authority.persistence
     admitted = [await _admit(native, text) for text in ("A", "B", "C")]
     old = admitted[0][1].ref
     executed, fresh = [], {}
@@ -81,9 +170,9 @@ async def test_exhaustion_reset_runs_queued_native_messages_on_the_fresh_session
     if new in authority.sessions:
         await authority._drain(SessionRef(authority.profile_id, new))
     assert executed == [("A", old.session_id), ("B", new), ("C", new), ("D", new)]
-    old_rows = list_session_admissions(db, session_id=old.session_id, pending_only=False)
+    old_rows = [admission_row(record) for record in db.admissions.list(session_id=old.session_id, pending_only=False)]
     assert [(r["request_id"], r["status"]) for r in old_rows] == [("A", "terminal")]
-    new_rows = list_session_admissions(db, session_id=new, pending_only=False)
+    new_rows = [admission_row(record) for record in db.admissions.list(session_id=new, pending_only=False)]
     assert [(r["request_id"], r["status"], r["outcome"]) for r in new_rows] == [
         (t, "terminal", "completed") for t in ("B", "C", "D")]
     # The re-home keeps each message's admission identity; a transport retry of B dedupes onto it.
@@ -101,7 +190,7 @@ async def test_exhaustion_reset_is_ordered_with_redelivery_and_cleanup(native, m
     the moved row (no UNIQUE collision rolling the whole move back); and the reset schedules the
     moved rows only after the conversation cleanup and topic binding sync."""
     from gateway.session_results import execution_result
-    runner, authority, db = native.runner, native.authority, native.authority.db
+    runner, authority, db = native.runner, native.authority, native.authority.persistence
     loop = asyncio.get_running_loop()
     admitted = [await _admit(native, text) for text in ("A", "B", "C")]
     old = admitted[0][1].ref
@@ -148,7 +237,7 @@ async def test_exhaustion_reset_is_ordered_with_redelivery_and_cleanup(native, m
         assert events == ["clear", "sync", "schedule"]
     await authority._drain(SessionRef(authority.profile_id, new))
     assert executed == ["A", "B", "C"]
-    new_rows = list_session_admissions(db, session_id=new, pending_only=False)
+    new_rows = [admission_row(record) for record in db.admissions.list(session_id=new, pending_only=False)]
     assert [(r["request_id"], r["admission_id"], r["status"]) for r in new_rows] == [
         ("B", admitted[1][1].admission_id, "terminal"), ("C", admitted[2][1].admission_id, "terminal")]
 
@@ -216,7 +305,7 @@ async def test_admission_reserved_on_the_old_route_commits_on_the_fresh_session(
     route's admission turn and queues behind it there."""
     import threading
     from gateway.session_results import execution_result
-    runner, authority, db = native.runner, native.authority, native.authority.db
+    runner, authority, db = native.runner, native.authority, native.authority.persistence
     loop = asyncio.get_running_loop()
     admitted = [await _admit(native, text) for text in ("A", "B", "C")]
     old = admitted[0][1].ref
@@ -261,7 +350,7 @@ async def test_admission_reserved_on_the_old_route_commits_on_the_fresh_session(
     assert retry.ref.session_id == late_d.ref.session_id == new
     await authority._drain(SessionRef(authority.profile_id, new))
     assert executed == [("A", old.session_id), ("B", new), ("C", new), ("D", new)]
-    assert [r["request_id"] for r in list_session_admissions(db, session_id=old.session_id, pending_only=False)] == ["A"]
+    assert [r["request_id"] for r in [admission_row(record) for record in db.admissions.list(session_id=old.session_id, pending_only=False)]] == ["A"]
 
 
 @pytest.mark.asyncio

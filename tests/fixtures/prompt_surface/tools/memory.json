@@ -1,10 +1,21 @@
 {
-  "description": "Save durable facts to persistent memory that survive across sessions. Memory is injected into every future turn, so keep entries compact and high-signal.\n\nHOW: make ALL your changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?}). The batch applies atomically and the char limit is checked only on the FINAL result — so a single call can remove/patch stale entries to free room AND add new ones, even when an add alone would overflow. The response reports current/limit chars and confirms completion; one batch call finishes the update, so don't repeat it.\n\nWHEN: only for facts that apply to EVERY session regardless of task: who the user is, stable environment facts, standing conventions with no task home. Anything learned while doing a task (procedures, pitfalls, and the user's preferences and corrections for that kind of work) belongs in the task's skill via skill_manage, where it loads only when relevant; memory is injected into every turn and must stay small.\n\nIF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that removes or shortens enough stale entries and adds the new one together.\n\nTARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your notes (environment, conventions, tool quirks, lessons).\n\nSKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, completed-work logs, temporary TODO state (use session_search for those). Reusable procedures belong in a skill, not memory.",
+  "description": "Save durable facts to persistent memory that survive across sessions. Memory is injected into every future turn, so keep entries compact and high-signal.\n\nHOW: make ALL your changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?, reason, evidence, ...}). Every operation needs a specific reason and source evidence; the tool records the exact before/after content in a structured JSONL audit log. The batch applies atomically and the char limit is checked only on the FINAL result — so a single call can remove/patch stale entries to free room AND add new ones, even when an add alone would overflow. The response reports current/limit chars and confirms completion; one batch call finishes the update, so don't repeat it. Unattended patch/remove proposals require approval.\n\nHISTORY: For a pure add, do not read history. Before patching, merging, compressing, migrating, or removing an existing entry, call memory(action='history', target=..., old_text=...) and inspect only its bounded related records; never load the full audit log into model context.\n\nWHEN: only for durable facts that apply across tasks, such as a standing user preference or stable environment fact. Put task-specific procedures, pitfalls, and corrections in the relevant Skill. Priority: user preferences & corrections > environment facts > procedures. The best memory stops the user repeating themselves.\n\nEVIDENCE TYPE: distinguish an actually observed incident or user correction from a merely preventive concern. Never label an unobserved concern as a lesson, and do not save generic safety precautions solely because they seem important; normal model safeguards do not need duplicate memory.\n\nREPOSITORY RECORDS: do not save implementation designs, architecture notes, or fork-only behavior already documented in repository docs. Keep only a short pre-load trigger when it is needed to select the correct Skill before those docs are read.\n\nIF FULL: first merge or compress without losing distinct reasons. Then remove entries that are demonstrably safe or expired. As a last resort, use deletion_type 'forced_capacity' only when the new durable fact is more valuable than every remaining candidate; provide loss_note so the evicted meaning remains recoverable in the log.\n\nTARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your notes (environment, conventions, tool quirks, lessons).\n\nSKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, completed-work logs, temporary TODO state (use session_search for those). Reusable procedures belong in a skill, not memory. Before deleting a possible duplicate, use skill_view to verify the Skill's actual content and keep any trigger needed before that Skill normally loads.",
   "name": "memory",
   "parameters": {
     "properties": {
+      "action": {
+        "description": "Read-only history lookup. Omit when using 'operations'.",
+        "enum": [
+          "history"
+        ],
+        "type": "string"
+      },
+      "old_text": {
+        "description": "For history only: a unique substring of the current entry.",
+        "type": "string"
+      },
       "operations": {
-        "description": "Changes applied atomically in one call against the final char budget; a single change is a one-item list.",
+        "description": "Batch shape: a list of operations applied atomically in one call against the final char budget. Preferred when making multiple changes or consolidating to make room. Each item needs action, reason, and evidence.",
         "items": {
           "additionalProperties": false,
           "properties": {
@@ -16,17 +27,55 @@
               ],
               "type": "string"
             },
+            "change_type": {
+              "enum": [
+                "add",
+                "replace",
+                "patch",
+                "merge",
+                "compress",
+                "migrate",
+                "delete"
+              ],
+              "type": "string"
+            },
             "content": {
-              "description": "Required for 'add' and 'patch'. For 'add', the new entry. For 'patch', the text that replaces old_text; the rest of the entry is kept.",
+              "description": "New entry for add; for patch, the text replacing exactly old_text. Other text is preserved.",
+              "type": "string"
+            },
+            "deletion_type": {
+              "enum": [
+                "safe",
+                "expired",
+                "forced_capacity"
+              ],
+              "type": "string"
+            },
+            "evidence": {
+              "description": "User statement or verified fact supporting it.",
+              "type": "string"
+            },
+            "loss_note": {
+              "description": "Required for forced_capacity removal.",
               "type": "string"
             },
             "old_text": {
-              "description": "REQUIRED for 'patch' and 'remove': text from one entry. 'patch' replaces exactly this span (it must occur once in the entry); 'remove' deletes the whole entry. Omit for 'add'.",
+              "description": "Substring identifying the entry for remove; exact unique span for patch.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why this operation is justified.",
+              "type": "string"
+            },
+            "related_skill": {
+              "description": "Skill verified with skill_view, if applicable.",
               "type": "string"
             }
           },
           "required": [
-            "action"
+            "action",
+            "reason",
+            "evidence"
           ],
           "type": "object"
         },
@@ -42,8 +91,7 @@
       }
     },
     "required": [
-      "target",
-      "operations"
+      "target"
     ],
     "type": "object"
   }

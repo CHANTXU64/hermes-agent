@@ -92,32 +92,35 @@ def test_lifecycle_publishes_native_request_messages(monkeypatch,mode):
 def test_stream_overflow_capture_observes_final_wire_body(monkeypatch, mode):
     from unittest.mock import MagicMock
     from agent.chat_completion_helpers import _StreamingCall
+    from fork_features.request_fork.wire import observe_attempt
     agent=MagicMock()
     agent.api_mode=mode
     agent.base_url="https://provider.invalid"
     agent.provider="test"
     agent.model="m"
+    agent._interrupt_requested=False
+    agent._disable_streaming=False
     agent._stream_options_unsupported=True
     body={"model":"m","messages":[{"role":"user","content":"after middleware"}],"max_tokens":1024}
     call=_StreamingCall(agent,copy.deepcopy(body),None)
     captured=[]
-    call.on_physical_request=lambda payload:captured.append(copy.deepcopy(payload))
+
     if mode=="chat_completions":
         client=MagicMock()
         client.chat.completions.create.side_effect=RuntimeError("overflow")
         agent._create_request_openai_client.return_value=client
         call.clients.set_client=lambda c:c
-        with pytest.raises(RuntimeError,match="overflow"):
+        with observe_attempt(agent, captured.append), pytest.raises(RuntimeError,match="overflow"):
             call._open_chat_stream(copy.deepcopy(body))
     else:
         client=MagicMock()
-        client.messages.stream.side_effect=RuntimeError("overflow")
+        client.messages.stream.return_value.__enter__.side_effect=RuntimeError("overflow")
         def relay(payload,send,**kwargs):
             payload=copy.deepcopy(payload)
             payload["messages"][0]["content"]="relay replaced payload"
             return send(payload)
         monkeypatch.setattr("agent.relay_llm.stream",relay)
-        with pytest.raises(RuntimeError,match="overflow"):
+        with observe_attempt(agent, captured.append), pytest.raises(RuntimeError,match="overflow"):
             call._call_anthropic(client)
     assert len(captured)==1
     assert captured[0]["messages"][0]["content"]==("relay replaced payload" if mode=="anthropic_messages" else "after middleware")

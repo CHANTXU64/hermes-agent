@@ -15,8 +15,8 @@ import pytest
 from PIL import Image
 
 import tools.browser_use_cli as bu_cli
-from tools import browser_session as bs
-from tools import browser_session_cloud as bs_cloud
+from browser import session as bs
+from browser import session_cloud as bs_cloud
 
 # sitecustomize on the harness's PYTHONPATH: the real browser_harness CLI runs, only its daemon transport is
 # faked. A png Page.captureScreenshot on a hidden target raises the harness's own IPC timeout.
@@ -47,9 +47,12 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
             state["hidden"] = False
             return {}
         if method == "Target.createTarget":
+            state["live"] = ["T1", "T2"]
             return {"targetId": "T2"}
         if method == "Target.attachToTarget":
             return {"sessionId": "S2"}
+        if method == "Page.navigate":
+            return {}
         if method == "Page.captureScreenshot":
             if params.get("format") == "png" and state["hidden"]:
                 raise h._IPCResponseTimeout(f"{method} timed out after {_response_timeout:g}s")
@@ -57,12 +60,46 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
         raise AssertionError(method)
 
     h.cdp = cdp
-    h._send = lambda req: {}
-    h.current_tab = lambda: {"targetId": "T1", "target_id": "T1", "url": "about:blank", "title": ""}
+    def send(req, **kwargs):
+        if req.get("meta") == "tabs":
+            return {"tabs": [{"targetId": tid, "owner": None} for tid in state.get("live", ["T1"])]}
+        if req.get("meta") == "switch_tab":
+            assert req["target_id"] in state.get("live", ["T1"])
+            state["selected"] = req["target_id"]
+            return {"session_id": "S1"}
+        if req.get("meta") == "current_tab" or req.get("method") == "Page.captureScreenshot":
+            h.ipc.state_path(h.NAME).write_text(json.dumps({
+                h.OWNER: {"current": "IMPLICIT", "created": ["IMPLICIT"]},
+                "sibling": {"current": "OTHER", "created": ["OTHER"]},
+            }))
+            state["live"] = ["T1", "IMPLICIT"]
+            return {"targetId": "IMPLICIT", "url": "about:blank", "title": ""}
+        if req.get("meta") != "new_tab":
+            return {}
+        # The first state publication was lost; the reused tab already existed in Chrome.
+        tid = "T1" if req["reuse"] and not state.get("navigated") else "T2"
+        state["navigated"] = True
+        h.ipc.state_path(h.NAME).write_text(json.dumps({h.OWNER: {
+            "tabs": ["T1", "T2"], "created": [tid], "current": tid,
+        }}))
+        if req.get("lose_reply"):
+            raise TimeoutError("reply lost after allocation")
+        return {"target_id": tid}
+
+    h._send = send
+    def current_tab():
+        tid = state.get("selected", "T1")
+        return {"targetId": tid, "target_id": tid, "url": "about:blank", "title": ""}
+    h.current_tab = current_tab
     import browser_harness.admin as admin, browser_harness.telemetry as telemetry
     admin.ensure_daemon = admin.print_update_banner = lambda *a, **k: None
     admin.daemon_alive = lambda *a, **k: True
-    admin.daemon_browser_kind = lambda *a, **k: os.environ.get("FAKE_DAEMON_KIND") or None
+    def daemon_kind():
+        kind = os.environ.get("FAKE_DAEMON_KIND")
+        if kind == "error":
+            raise OSError("daemon unavailable")
+        return kind or None
+    admin.daemon_browser_kind = daemon_kind
     telemetry.is_enabled = lambda: False
     telemetry.capture_cli_event = lambda *a, **k: None
 """)
@@ -73,8 +110,8 @@ def run_exec(monkeypatch, tmp_path):
     """browser_exec on the local or cloud-provider route; the real harness CLI with the fake transport above."""
     monkeypatch.delenv("BU_NAME", raising=False)
     monkeypatch.delenv("BU_AUTOSPAWN", raising=False)
-    monkeypatch.setattr("tools.browser_session_cdp.get_cdp_override", lambda: "")
-    monkeypatch.setattr("tools.browser_session_cdp.get_cdp_override_raw", lambda: "")
+    monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
+    monkeypatch.setattr("browser.session_cdp.get_cdp_override_raw", lambda: "")
     monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda env, task_id: None)
     monkeypatch.setattr(bu_cli, "_exec_route_is_sidecar", {}, raising=False)
     monkeypatch.setattr(bu_cli, "_driven_daemons", {})
@@ -88,26 +125,38 @@ def run_exec(monkeypatch, tmp_path):
     log = tmp_path / "cdp.jsonl"
 
     def run(activate_works: bool, cloud: bool = False, code: str = "print(capture_screenshot({shot!r}))",
-            autospawn_daemon_kind: str = ""):
+            autospawn_daemon_kind: str | None = None, session="", tab_id=None):
         monkeypatch.setattr(bs_cloud, "get_cloud_provider", (lambda: object()) if cloud else (lambda: None))
-        if autospawn_daemon_kind:  # direct-API Browser Use config: the harness picks its own browser
+        if autospawn_daemon_kind is not None:  # empty string simulates a daemon with no kind report
             monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: SimpleNamespace(name="browser-use"))
             monkeypatch.setattr(bu_cli, "_use_gateway", lambda cfg: False)
             monkeypatch.setattr(bu_cli, "_browser_use_api_key_set", lambda: True)
-        monkeypatch.setenv("FAKE_DAEMON_KIND", autospawn_daemon_kind)
+        monkeypatch.setenv("FAKE_DAEMON_KIND", autospawn_daemon_kind or "")
         monkeypatch.setattr(bs, "get_session_info",
                             lambda key: {"cdp_url": f"ws://127.0.0.1:47000/devtools/browser/{key}",
                                          "features": {} if cloud else {"local": True}})
         monkeypatch.setenv("FAKE_CDP_LOG", str(log))
         monkeypatch.setenv("FAKE_ACTIVATE_WORKS", "1" if activate_works else "0")
         shot = tmp_path / "shot.png"
-        result = bu_cli.browser_exec(code.format(shot=str(shot)), task_id="t", timeout_s=60)
+        # The unnamed provider route is not marked private. Select the fake
+        # browser's existing tab so the screenshot/new_tab payload actually runs.
+        result = bu_cli.browser_exec(code.format(shot=str(shot)), task_id="t", timeout_s=60,
+                                     session=session, tab_id="T1" if cloud else tab_id)
         if not isinstance(result, str):  # a native screenshot result (image attached)
             result = json.dumps({"success": True, "screenshot_path": str(shot)})
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return json.loads(result), shot, calls
 
     return run
+
+
+def test_selected_tab_keeps_page_helpers_available(run_exec):
+    result, _, _ = run_exec(True, cloud=True, code="""
+assert all(callable(fn) for fn in (page_list, click_ref, fill_ref))
+print('SELECTED', current_tab()['targetId'])
+""")
+    assert result.get("success") is True, result
+    assert "SELECTED T1" in result["output"]
 
 
 @pytest.mark.parametrize("as_path", [False, True], ids=["str", "pathlib"])
@@ -153,6 +202,54 @@ def test_new_tab_is_brought_to_front_only_on_a_cloud_browser(run_exec, cloud):
     assert activations == ([{"method": "Target.activateTarget", "timeout": 5.0, "targetId": "T2"}] if cloud else [])
 
 
+def test_new_tab_tracks_creation_but_not_reuse_of_a_users_blank_tab(run_exec):
+    result, _, _ = run_exec(True, code="""
+import os
+from pathlib import Path
+log = Path(os.environ['HERMES_BROWSER_CREATED_TARGETS_FILE'])
+before = log.read_text().splitlines()
+assert new_tab('about:blank#first') == 'T1'
+assert new_tab('about:blank#second') == 'T2'
+print('CREATED', log.read_text().splitlines()[len(before):])
+""")
+    assert result.get("success") is True, result
+    assert "CREATED ['T2']" in result.get("output", "") + result.get("stdout", ""), result
+
+
+@pytest.mark.parametrize("request_code", ["dict(meta='current_tab')", "dict(method='Page.captureScreenshot')"])
+def test_implicit_creation_is_attributed_once_to_the_requesting_owner(run_exec, request_code):
+    result, _, _ = run_exec(True, code=f"""
+import os
+from pathlib import Path
+import browser_harness.helpers as h
+log = Path(os.environ['HERMES_BROWSER_CREATED_TARGETS_FILE'])
+before = log.read_text().splitlines()
+import json
+h.ipc.state_path(h.NAME).write_text(json.dumps(dict([(h.OWNER, dict(current='CLOSED', created=['CLOSED']))])))
+h._send({request_code})
+h._send({request_code})
+print('CREATED', log.read_text().splitlines()[len(before):])
+""")
+    assert result.get("success") is True, result
+    assert "CREATED ['IMPLICIT']" in result.get("output", "") + result.get("stdout", ""), result
+
+
+def test_creation_recovered_after_reply_loss_preserves_timeout(run_exec):
+    result, _, _ = run_exec(True, code="""
+import os
+from pathlib import Path
+import browser_harness.helpers as h
+log = Path(os.environ['HERMES_BROWSER_CREATED_TARGETS_FILE'])
+before = log.read_text().splitlines()
+try:
+    h._send(dict(meta='new_tab', reuse=False, lose_reply=True))
+except TimeoutError:
+    print('RECOVERED', log.read_text().splitlines()[len(before):])
+""")
+    assert result.get("success") is True, result
+    assert "RECOVERED ['T2']" in result.get("output", "") + result.get("stdout", ""), result
+
+
 def test_cloud_new_tab_survives_a_provider_rejecting_activation(run_exec):
     result, _, calls = run_exec(False, cloud=True, code="print('TAB', new_tab())")
 
@@ -161,13 +258,40 @@ def test_cloud_new_tab_survives_a_provider_rejecting_activation(run_exec):
     assert [c["targetId"] for c in calls if c["method"] == "Target.activateTarget"] == ["T2"]
 
 
+@pytest.mark.parametrize("session", ["", "r7k2"], ids=["default", "named"])
+@pytest.mark.parametrize("daemon_kind", ["local", "cdp", "", "error", "cloud"])
+def test_autospawn_without_target_only_runs_on_confirmed_cloud(run_exec, session, daemon_kind):
+    code = "cdp('Page.navigate', url='about:blank'); print('PAYLOAD')"
+    result, _, calls = run_exec(True, code=code, autospawn_daemon_kind=daemon_kind, session=session)
+    assert result.get("success") is True, result
+    if daemon_kind == "cloud":
+        assert "PAYLOAD" in result["output"]
+        assert [c["method"] for c in calls] == ["Page.navigate"]
+    else:
+        assert calls == [], result
+        listing = json.loads(result["output"])
+        assert listing["selection_required"] is True
+        assert [tab["targetId"] for tab in listing["tabs"]] == ["T1"]
+
+
+@pytest.mark.parametrize("session", ["", "r7k2"], ids=["default", "named"])
+@pytest.mark.parametrize("tab_id,selected", [("T1", "T1"), ("new", "T2")])
+def test_autospawn_shared_explicit_target(run_exec, session, tab_id, selected):
+    result, _, calls = run_exec(True, code="print('SELECTED', current_tab()['targetId'])",
+                                autospawn_daemon_kind="local", session=session, tab_id=tab_id)
+    assert result.get("success") is True, result
+    assert f"SELECTED {selected}" in result["output"]
+    assert [c["method"] for c in calls] == (["Target.createTarget"] if tab_id == "new" else [])
+
+
 @pytest.mark.parametrize("daemon_kind", ["local", "cloud"])
 def test_autospawn_route_activates_only_when_the_harness_actually_reached_cloud(run_exec, daemon_kind):
     # BU_AUTOSPAWN attaches to a local Chrome that is already listening instead of provisioning a cloud
     # browser: the configured cloud intent says nothing about which browser the daemon is driving.
     code = "print(capture_screenshot({shot!r})); print('TAB', new_tab())"
-    result, _, calls = run_exec(True, code=code, autospawn_daemon_kind=daemon_kind)
+    result, _, calls = run_exec(True, code=code, autospawn_daemon_kind=daemon_kind, tab_id="T1")
 
     assert result.get("success") is True, result.get("stderr") or result
+    assert any(c["method"] == "Page.captureScreenshot" for c in calls), result
     activations = [c["targetId"] for c in calls if c["method"] == "Target.activateTarget"]
     assert activations == (["T1", "T2"] if daemon_kind == "cloud" else []), calls

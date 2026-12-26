@@ -12,6 +12,9 @@ memory autonomous while making every public memory mutation traceable.
 
 ## Behavior
 
+- Live edits use `patch` (a unique substring) rather than the removed `replace` action. Pass the whole original entry as `old_text` to change all of it. Keep transaction receipts, audit metadata, history and rollback for both single and batched writes.
+- Only an already staged, pinned legacy edit with full audit metadata may use legacy replay. Incomplete proposals stay pending; reject and recreate them with evidence, never infer missing fields.
+
 - Successful `memory` tool writes append one structured event per line to
   `MEMORY_CHANGELOG.jsonl`, including the exact before/after entry, reason,
   evidence, semantic change type, batch transaction ID, related Skill, and

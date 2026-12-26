@@ -2,7 +2,7 @@
 
 The host approval core owns deterministic floors, allowlists, human transports,
 and execution.  This module owns request-scoped authorization context and
-composes the Fork evidence, reviewer, and retry policies behind one facade.
+composes Fork evidence and structured review behind one facade.
 Host services are injected; this module never imports the approval core or tool
 execution modules.
 """
@@ -16,14 +16,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
-from . import retry_policy, script_evidence, smart_review
+from . import script_evidence, smart_review
 
 SmartApprovalResult = smart_review.SmartApprovalResult
-AutomatedDenialState = retry_policy.AutomatedDenialState
 MAX_SCRIPT_BYTES = script_evidence.MAX_SCRIPT_BYTES
 
-_smart_approval_context: contextvars.ContextVar[dict[str, Any]] = (
-    contextvars.ContextVar("smart_approval_context", default={})
+
+def has_shell_script_entry(command: str) -> bool:
+    """Predict a live script-evidence check without touching a backend or filesystem."""
+    return bool(script_evidence._direct_shell_script_paths(command))
+
+
+_smart_approval_context: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("smart_approval_context", default=None)
 )
 
 
@@ -189,10 +194,6 @@ class ApprovalPolicy:
     operator_policy: str
     strip_shell_comments: Callable[[str], str]
     call_llm: Callable[..., Any]
-    redact_action: Callable[[str], str]
-    retry_key: Optional[tuple[str, str]]
-    lock: Any
-    max_retry_entries: int
 
     @property
     def prefers_chinese(self) -> bool:
@@ -208,12 +209,14 @@ class ApprovalPolicy:
         cwd: Optional[str],
         source_kind: str,
         read_script: Optional[Callable[[str], Optional[str]]],
+        remote: bool = False,
     ) -> list[dict[str, str]]:
         return script_evidence.collect_direct_script_evidence(
             action,
             cwd=cwd,
             source_kind=source_kind,
             read_script=read_script,
+            remote=remote,
         )
 
     def review(
@@ -262,130 +265,3 @@ class ApprovalPolicy:
             review,
             prefers_chinese=self.prefers_chinese,
         )
-
-    def format_repeat_denial(
-        self,
-        outcome: str,
-        deny_reason: Optional[str] = None,
-        breaker_addendum: str = "",
-    ) -> str:
-        return retry_policy.format_user_denial_message(
-            outcome,
-            deny_reason,
-            breaker_addendum,
-            prefers_chinese=self.prefers_chinese,
-        )
-
-    def first_denial(
-        self,
-        action: str,
-        description: str,
-        *,
-        source_kind: str,
-        breaker_addendum: str = "",
-    ) -> dict:
-        if self.retry_key is None:
-            if self.prefers_chinese:
-                message = (
-                    f"智能审批已拒绝这项操作。原因：{description}。"
-                    "当前执行环境没有可用的一次性人工审批通道，"
-                    "因此不能提供重复后转人工的路径。不要重试、改写、拆分或换用其他路径。"
-                )
-            else:
-                message = (
-                    f"Smart approval denied this operation: {description}. This execution "
-                    "context has no one-shot human approval route, so repeat-to-human "
-                    "escalation is unavailable. "
-                    "Do not retry, rewrite, split, or use another route."
-                )
-            return {
-                "approved": False,
-                "message": message + breaker_addendum,
-                "description": description,
-                "smart_denied": True,
-                "outcome": "auto_denied",
-                "retry_escalation_available": False,
-                "user_consent": False,
-            }
-        result = retry_policy.first_automated_denial_result(
-            self.retry_key,
-            action,
-            description,
-            source_kind=source_kind,
-            prefers_chinese=self.prefers_chinese,
-            lock=self.lock,
-            max_entries=self.max_retry_entries,
-        )
-        result["message"] += breaker_addendum
-        return result
-
-    def record_user_denial(
-        self,
-        action: str,
-        *,
-        source_kind: str,
-        reason: Optional[str] = None,
-    ) -> None:
-        if self.retry_key is None:
-            return
-        retry_policy.record_user_denial(
-            self.retry_key,
-            action,
-            source_kind=source_kind,
-            reason=reason,
-            lock=self.lock,
-            max_entries=self.max_retry_entries,
-        )
-
-    def latched_user_denial(
-        self,
-        action: str,
-        *,
-        source_kind: str,
-    ) -> Optional[dict]:
-        if self.retry_key is None:
-            return None
-        return retry_policy.latched_user_denial_result(
-            self.retry_key,
-            action,
-            source_kind=source_kind,
-            prefers_chinese=self.prefers_chinese,
-            lock=self.lock,
-        )
-
-    def consume_similar_denial(
-        self,
-        action: str,
-        *,
-        source_kind: str,
-    ) -> Optional[AutomatedDenialState]:
-        if self.retry_key is None:
-            return None
-        return retry_policy.consume_similar_automated_denial(
-            self.retry_key,
-            action,
-            source_kind=source_kind,
-            lock=self.lock,
-        )
-
-    def repeat_manual_description(
-        self,
-        action: str,
-        policy_reason: str,
-        *,
-        source_kind: str,
-    ) -> str:
-        return retry_policy.generate_repeat_manual_description(
-            action,
-            policy_reason,
-            latest_user_message=str(
-                self.approval_context.get("latest_user_message") or ""
-            ),
-            redact_action=self.redact_action,
-            call_llm=self.call_llm,
-            source_kind=source_kind,
-        )
-
-
-def clear_retry_session(session_key: str, *, lock: Any) -> None:
-    retry_policy.clear_session(session_key, lock=lock)

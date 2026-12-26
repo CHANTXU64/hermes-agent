@@ -64,6 +64,7 @@ def test_manager_rewind_fans_out_to_provider_rewind_hook():
 @pytest.mark.asyncio
 async def test_gateway_undo_notifies_cached_agent_memory_rewind(store):
     from gateway.slash_commands import GatewaySlashCommandsMixin
+    from tests.fixtures.storage_seed import seed_messages
 
     class _Runner(GatewaySlashCommandsMixin):
         def __init__(self):
@@ -90,8 +91,8 @@ async def test_gateway_undo_notifies_cached_agent_memory_rewind(store):
     session_key = build_session_key(source)
     entry = store.get_or_create_session(source)
     for i in range(1, 4):
-        store._db.append_message(entry.session_id, "user", f"q{i}")
-        store._db.append_message(entry.session_id, "assistant", f"a{i}")
+        seed_messages(store.persistence, entry.session_id,
+                      {"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"})
     mm = SimpleNamespace(on_session_rewind=lambda *args, **kwargs: None)
     calls = []
     mm.on_session_rewind = lambda *args, **kwargs: calls.append((args, kwargs))

@@ -429,7 +429,7 @@ def test_violated_prohibition_field_is_parsed(tmp_path):
 
 def test_real_guard_paths_use_separate_safety_findings(tmp_path, monkeypatch):
     import json
-    from tools import approval, approval_context
+    from approval import gate as approval, context as approval_context
     from fork_features.approval.policy import set_smart_approval_context, reset_smart_approval_context
 
     monkeypatch.setenv("HERMES_EXEC_ASK", "1")

@@ -28,7 +28,7 @@ def _apply(agent, flag: str | None, restart_count: int, response=None):
         conversation_history=[], user_message="hi", api_kwargs={}, current_turn_user_idx=0,
         final_response=None, retry_count=0, max_retries=MAX_RETRIES, api_call_count=1,
         restart_count=restart_count, length_continue_retries=0,
-        _preflight_compression_blocked=True, _turn_exit_reason="unknown",
+        _preflight_compression_blocked=True, _last_preflight_pressure=55_000, _turn_exit_reason="unknown",
     )
 
 
@@ -36,7 +36,7 @@ def _agent():
     budget = SimpleNamespace(refunds=0)
     budget.refund = lambda: setattr(budget, "refunds", budget.refunds + 1)
     agent = SimpleNamespace(iteration_budget=budget, steered=[])
-    agent._drain_pending_redirect = lambda: "last correction"
+    agent._drain_pending_redirect = lambda *, unapplied: "last correction"
     agent.steer = agent.steered.append
     return agent
 
@@ -50,6 +50,9 @@ def test_single_restart_still_reissues_the_iteration(flag):
     assert (agent.iteration_budget.refunds, verdict.api_call_count) == (1, 0)
     if flag == "restart_with_rebuilt_messages":
         assert verdict._preflight_compression_blocked is False  # still the single consumer
+        assert verdict._last_preflight_pressure is None
+    else:
+        assert verdict._last_preflight_pressure == 55_000
 
 
 @pytest.mark.parametrize("flag", RESTART_FLAGS)

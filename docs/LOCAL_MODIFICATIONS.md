@@ -86,7 +86,7 @@ scripts/run_tests.sh tests/agent/test_auxiliary_codex_model_scope.py tests/agent
 
 Files / touchpoints:
 - `pm/environments.py` — record dependency paths actually activated by this process, scoped to the checkout.
-- `tools/environments/local_pythonpath.py` — strip activated dependencies as well as the current selection from external child environments.
+- `terminal_backends/local_pythonpath.py` — strip activated dependencies as well as the current selection from external child environments.
 - `tools/code_execution_env.py` — preserve inherited boot dependencies when the code child uses the same interpreter; do not inject an unactivated generation.
 - `tests/tools/test_pythonpath_generation_rollover.py` — generation rollover, path preservation, launcher variants and real spawned-child imports.
 
@@ -151,68 +151,42 @@ scripts/run_tests.sh tests/agent/test_request_telemetry.py tests/agent/test_firs
 ### Fixed-clock session heartbeats and incremental inbox scanner
 
 - ID: `daily-session-heartbeat`
-- Status: active
-- Depends on: none (uses upstream heartbeat persistence, ownership and adapter admission)
-- Source boundary: logical-only
+- Status: active for the independent inbox scanner only. Fixed-time session heartbeat extension retired by owner decision at `56560c3fe5`.
+- Depends on: none. Source boundary: logical-only.
 
 Files / touchpoints:
-- `fork_features/daily_heartbeat.py` — Fork wall-clock validation, next occurrence, shared daily-command parser.
-- `hermes_cli/heartbeat.py` — native state serialization, due/status calculation and manager daily setter; existing interval mode remains valid.
-- `gateway/slash_commands_goals.py`, `hermes_cli/cli_commands_mixin.py` — thin command entry points; existing pollers own scheduling and session execution.
-- `scripts/todo_file_watch.py` — standalone local inbox discovery/acknowledgement, no scheduler or model; writes state outside business files.
-- `tests/fork/test_daily_heartbeat.py`, `tests/fork/test_todo_file_watch.py` — behaviour and real temporary storage/adapter tests.
+- `scripts/todo_file_watch.py` — standalone discovery and acknowledgement, independent of the scheduler.
+- `tests/fork/test_todo_file_watch.py` — inbox lifecycle.
+- `hermes_cli/loops.py`, `hermes_cli/heartbeat.py`, `tests/hermes_cli/test_loops_heartbeat_form.py` — official interval loop and previously saved interval controls, without a Fork scheduler.
 
 Intent / invariants:
-- `/heartbeat daily HH:MM,HH:MM IANA-timezone <prompt>` runs at named local times in the original session/model; it is not an isolated judge or a cron delivery. Dates/timezones are independent of host TZ. Repeated identical active setup preserves timing; pause/resume reanchors; missed ticks coalesce. Existing reset/suspend/compression ownership rules remain authoritative.
-- `/heartbeat weekly <Mon-Fri times> <Sat-Sun times> IANA-timezone <prompt>` uses separate weekday/weekend times without a holiday calendar or make-up-workday rules. Weekly mode does not replay a previous day's missed tick before today's first slot; same-day delayed ticks still coalesce under native idle-session admission.
-- Daily/weekend fields must survive JSON reload and compression migration. Never use zero interval as a periodic fallback for daily state. Old interval-only state still loads and executes unchanged.
 - Inbox initialization is explicit and idempotent. Only first-seen paths become pending, with local unchanged renames recognized; acknowledged ordinary edits are not new arrivals. Pending content changes invalidate old acknowledgement IDs. Discovery is not business completion: pending survives read/analysis/recording failure until an explicit durable record reference is provided. Missing/corrupt state never silently rebaselines. Ignore temporary files and symlinks; business files are never changed.
-- Gateway/CLI text commands are the supported daily entry points; no Desktop daily-schedule editor or new external wake API is provided. Profile shortcuts and business prompt are deployment configuration, not global defaults.
+- Use official `/loop` only. Do not revive `/heartbeat daily` or `/heartbeat weekly`, rewrite old shortcuts automatically, or convert a wall-clock schedule to a guessed interval. Interval loops are not a time-of-day replacement. The obsolete wall-clock parser and its dedicated tests were retired together.
 
-Merge decision:
-- Preserve when: upstream only supports elapsed intervals, or its replacement loses original-session execution, timezone, repeated-enable or pending/ack contracts.
-- Drop when: an upstream replacement is behaviour-tested against these invariants and the user accepts it.
-- Ask user when: upstream introduces a different schedule/session lifecycle or a second-model heartbeat design; PR #92656 only changes heartbeat model routing and is not equivalent.
+Merge decision: preserve the independent scanner; do not restore the fixed-time extension. Ask before changing inbox acknowledgement or adding any replacement scheduler.
 
-Verification:
-```bash
-scripts/run_tests.sh tests/fork/test_daily_heartbeat.py tests/fork/test_todo_file_watch.py tests/hermes_cli/test_heartbeat.py tests/gateway/test_heartbeat_poller.py tests/gateway/test_heartbeat_watch_restore.py tests/gateway/test_heartbeat_execution_ownership.py tests/gateway/test_heartbeat_acceptance.py tests/gateway/test_heartbeat_session_boundaries.py tests/gateway/test_heartbeat_watch_lifecycle.py
-```
+Verification: `scripts/run_tests.sh tests/fork/test_todo_file_watch.py tests/hermes_cli/test_loops_heartbeat_form.py`.
 
-- Upstream status: fork-only; related non-equivalent candidate https://github.com/NousResearch/hermes-agent/pull/92656
-- Last validated: upstream inspected `2f21d29f4446134b51b7e6b1d2f515502bc0ae5e`; Fork base `694d9251cd17ece85cdb758c9adb64ea6434385b` plus working changes. Local validation only; running Gateway requires user-controlled restart.
-- Feature docs: none — focused contracts and deployment-specific task instructions suffice.
+Upstream status: official loop adopted; scanner remains fork-only. Last validated: isolated tests on `56560c3fe5` with the scanner. Feature docs: none.
 
 ### Auxiliary capacity 503/529 reaches the configured fallback chain
 
 - ID: `auxiliary-capacity-5xx-fallback`
-- Status: active
-- Depends on: none (uses the existing auxiliary recovery ladder and candidate quarantine)
-- Source boundary: logical-only
+- Status: active regression coverage only; the narrower capacity-only policy is retired by owner decision at `56560c3fe5`.
+- Depends on: official auxiliary recovery policy. Source boundary: logical-only.
 
 Files / touchpoints:
-- `agent/auxiliary_client.py` — `_is_capacity_server_error` (status 503/529) plus one `_FALLBACK_REASONS` entry labelled `provider overloaded`; shared hotspot.
-- `agent/auxiliary_health.py` — `provider overloaded` gets the short transient candidate quarantine.
-- `tests/fork/test_auxiliary_capacity_5xx_fallback.py` — real local HTTP relay with a temporary `HERMES_HOME` config.
+- `agent/auxiliary_error_policy.py`, `agent/auxiliary_client.py`, `agent/auxiliary_health.py` — official failure classification, retry ladder and short quarantine.
+- `tests/fork/test_auxiliary_capacity_5xx_fallback.py` — local HTTP relay and temporary configuration.
+- `agent/auxiliary_task_config.py` and `tests/hermes_cli/test_plugin_auxiliary_tasks.py` — when a plugin task changes provider, do not carry another provider’s default model, endpoint, key or extra body across the override. Retain explicit overrides.
 
-Intent / invariants:
-- A relay (Sub2API) answers 503 "Service temporarily unavailable" when every account for a model is cooling down after an upstream 429. Approval and other auxiliary tasks with `auxiliary.<task>.fallback_chain` must use that chain after the same-provider transient retries (`auxiliary.transient_retries`) are spent, instead of escalating straight to the user.
-- Only 503 and 529 qualify. 500/502/504 keep retry-then-raise by explicit user decision; do not widen to all 5xx.
-- Existing explicit-provider gates are unchanged: with no task chain, only the existing main-agent net may run. Main conversation fallback is untouched.
+Intent / invariants: after same-provider transient retries, a configured auxiliary fallback chain can handle 503/529 and now also 500/502/504. Do not invent an unconfigured route or alter the main conversation's policy.
 
-Merge decision:
-- Preserve when: the upstream auxiliary ladder still raises after transient retries on a 503/529.
-- Drop when: upstream (its `auxiliary_error_policy.fallback_label` rewrite labels overloaded verdicts `provider overloaded`) is merged and the tests above still pass with this patch removed — but check that upstream does not also send 500/502/504 to the chain (it labels them `server error`); if it does, ask the user before accepting.
-- Ask user when: upstream fallback admits additional 5xx statuses or changes the same-provider retry budget before fallback.
+Merge decision: preserve the official recovery ladder, not the former status whitelist. Keep the local relay tests unless equivalent coverage is verified. Ask if retry or route scope changes again.
 
-Verification:
-```bash
-scripts/run_tests.sh tests/fork/test_auxiliary_capacity_5xx_fallback.py tests/agent/test_auxiliary_fallback_multihop.py tests/agent/test_auxiliary_auth_rung_fallthrough.py
-```
+Verification: `scripts/run_tests.sh tests/fork/test_auxiliary_capacity_5xx_fallback.py tests/agent/test_auxiliary_error_policy.py`.
 
-- Upstream status: partially upstreamed — upstream main `3c45ea7dfd` labels 503/529 `provider overloaded` and 500/502/504 `server error`, both fallback-eligible; the Fork keeps only the capacity pair.
-- Last validated: upstream inspected `3c45ea7dfd`; Fork base `4997433aba` plus working changes. Running Gateway requires user-controlled restart.
-- Feature docs: none — single-rung change.
+Upstream status: official behavior accepted. Last validated: isolated relay tests against `56560c3fe5` with the Fork auxiliary adapter. Feature docs: none.
 
 ### 1. Hindsight Chinese / Unicode support
 
@@ -550,7 +524,7 @@ Status: preserve existing recall policy; adapt to fixed upstream memory interfac
 Current usage and merge boundary:
 - Recall completes before the current model response. Its internal worker is an outer-timeout boundary, not speculative recall for the next turn.
 - The installed provider's post-turn `queue_prefetch` is a no-op and `auto_retain` is disabled; the official background sync/prefetch protection is not a reason to enable either path.
-- Preserve previous-assistant/turn inputs, provider-declared full wait budgets, timeout invalidation and the memory auxiliary-task registration bridge. The official process-wide prefetch gate uses that same effective provider budget so an allowed slow call is not mislabeled as overdue.
+- Preserve the active session ID, previous assistant message and turn ID during synchronous prefetch, provider-declared full wait budgets, timeout invalidation and the memory auxiliary-task registration bridge. The official process-wide prefetch gate uses that same effective provider budget so an allowed slow call is not mislabeled as overdue.
 - Retain official generic lifecycle/stability fixes without changing the P5 prompt, configured models, recall-selection rules or current activation settings. Full plugin/host verification remains pending other functional merge decisions.
 
 Date: 2026-07-17; external-prefetch timeout compatibility fix 2026-07-19;
@@ -764,7 +738,7 @@ Historical commit: `ae8c0acd`
 
 Historical files:
 
-- `tools/transcription_tools.py`
+- `speech/transcription/transcriber.py`
 - `agent/transcription_registry.py`
 - `tests/fork/test_mlx_whisper_stt.py`
 
@@ -1070,7 +1044,7 @@ Files:
 
 - `plugins/qwen_stt/plugin.yaml`
 - `plugins/qwen_stt/__init__.py`
-- `tools/transcription_tools.py` (generic plugin dispatch only)
+- `speech/transcription/transcriber.py` (generic plugin dispatch only)
 - `agent/transcription_registry.py` (generic plugin registry only)
 - `tests/fork/test_custom_stt.py`
 - `tests/fork/test_qwen_stt_plugin.py`
@@ -1087,13 +1061,13 @@ What changed:
 
 - Moved all `stt.custom_api` defaults, credential resolution, request
   construction, keyword/Prompt mapping, response parsing and error envelopes
-  from `tools/transcription_tools.py` into `plugins/qwen_stt/__init__.py`.
+  from `speech/transcription/transcriber.py` into `plugins/qwen_stt/__init__.py`.
 - The plugin registers the historical Provider name `custom_api` through
   `PluginContext.register_transcription_provider()`. Existing `stt.provider`,
   `stt.custom_api`, `STT_CUSTOM_API_*` and `QWEN_API_KEY` configuration remains
   valid; no user STT configuration migration is required.
 - Removed `custom_api` from the core built-in/reserved Provider sets and removed
-  its special dispatch branch. `tools/transcription_tools.py` now reaches it only
+  its special dispatch branch. `speech/transcription/transcriber.py` now reaches it only
   through Hermes' generic plugin dispatcher.
 - Removed the custom STT schema/default block from core `DEFAULT_CONFIG`; the
   plugin owns mode-aware defaults while `load_config()` continues to preserve
@@ -1134,15 +1108,15 @@ Merge protection:
 - Preserve `stt.custom_api.prompt`/`keywords` and the DashScope `input_text`
   context mapping; do not move keywords into the audio item or send an empty
   context message.
-- Preserve the generic plugin dispatcher in `tools/transcription_tools.py` and
+- Preserve the generic plugin dispatcher in `speech/transcription/transcriber.py` and
   the registration hook in `agent/transcription_registry.py`; Provider-specific
   behavior belongs in the plugin.
 
 Verification:
 
 ```bash
-./venv/bin/python -m pytest tests/fork/test_custom_stt.py tests/fork/test_qwen_stt_plugin.py tests/tools/test_transcription.py tests/tools/test_transcription_dotenv_fallback.py tests/hermes_cli/test_config.py tests/gateway/test_stt_config.py -q -o 'addopts='
-./venv/bin/python -m py_compile plugins/qwen_stt/__init__.py tools/transcription_tools.py agent/transcription_registry.py
+./venv/bin/python -m pytest tests/fork/test_custom_stt.py tests/fork/test_qwen_stt_plugin.py tests/speech/test_transcription.py tests/speech/test_transcription_dotenv_fallback.py tests/hermes_cli/test_config.py tests/gateway/test_stt_config.py -q -o 'addopts='
+./venv/bin/python -m py_compile plugins/qwen_stt/__init__.py speech/transcription/transcriber.py agent/transcription_registry.py
 ```
 
 Feature docs: none — this focused Provider plugin is fully described here.
@@ -1248,10 +1222,12 @@ Codex Responses cache routing:
 Primary files:
 
 - `agent/agent_init.py`
-- `hermes_state_messages.py`
+- `persistence/conversation/messages.py`
 - `tests/agent/test_turn_finalizer_cleanup_guard.py`
-- `tests/hermes_state/test_hermes_state.py`
+- `tests/persistence_sqlite/conversation_store/test_transcript_reads.py`
 - `fork_features/prompt_cache_routing.py` (Fork scope/header policy)
+- `agent/background_review.py`, `agent/prompt_cache_scope.py` — same-model review and `/btw` scope inheritance.
+- `tests/agent/test_run_agent_codex_responses.py`, `tests/agent/test_background_review_cache_parity.py`, `tests/agent/test_prompt_cache_scope.py`
 - `agent/turn_context.py` (`build_turn_context` collection and
   `build_api_messages` request-copy application seam)
 - `agent/conversation_loop.py` (official correction sidecars and independent request-freeze boundary)
@@ -1268,7 +1244,7 @@ Primary files:
 - `gateway/session_transcript.py`
 - `gateway/slash_commands.py`
 - `hermes_cli/cli_commands_mixin.py`
-- `hermes_state.py` / `hermes_state_messages.py` (official sidecar persistence/replay; independent transcript options decided separately)
+- `hermes_state.py` / `persistence/conversation/messages.py` (official sidecar persistence/replay; independent transcript options decided separately)
 - `tests/agent/test_api_content_sidecar.py`
 - `tests/agent/test_model_metadata.py`
 - `tests/agent/test_gateway_turn_sidecar.py`
@@ -1287,6 +1263,7 @@ Merge protection:
 - Preserve plugin recovery content collection and Hindsight recall preparation. Independent recall-policy and plugin-lifecycle conflicts require their own owner decision.
 - Keep MoA reference and aggregator context available through the current API-bound user view.
 - Do not merge delegate or branch cache scope merely because `parent_session_id` is present. Preserve the independent cache-routing priority, explicit-key rules, physical/logical split and upstream content-addressed key hardening until separately decided.
+- Detached same-model reviews and `/btw` share the parent’s resolved Gateway or compression-root route, including physical fallback when lineage cannot be read. Keep the physical `session_id`, ordinary content addressing, explicit keys and isolated sibling or tagged scopes. Compare the final body and routing headers, not just the intermediate scope.
 - Preserve the model-visible `hindsight_retain` tool, generic `/undo`, multi-account routing and official lifecycle improvements. Do not revive the retired provider-owned `/retain` chain; the config-defined Quick Command remains independent.
 
 Historical implementation references (not current placement rules or candidate validation):
@@ -1444,7 +1421,10 @@ Files:
 - `fork_features/telegram_tool_progress.py`
 - `gateway/run.py`
 - `gateway/run_turn_runner.py`
-- `gateway/run_turn_progress.py` — fixed-official relocated progress owner; Fork terminal/literal formatting adaptation
+- `gateway/run_turn_progress.py` — official progress owner; Telegram terminal and literal rollover adaptation.
+- `gateway/platforms/base.py`, `gateway/platforms/base_chunking.py` — UTF-16-aware literal chunking without Markdown repair.
+- `plugins/platforms/telegram/telegram_overflow_edit.py` — preserve literal continuations and retry only the outstanding tail.
+- `tests/fork/test_telegram_progress_new_host.py` — formatter, rollover and API boundary tests.
 - `plugins/platforms/telegram/adapter.py`
 - `tests/fork/test_telegram_tool_progress_literal_text.py`
 - `tests/gateway/test_run_progress_topics.py`
@@ -1514,7 +1494,7 @@ scripts/run_tests.sh tests/fork/test_telegram_tool_progress_literal_text.py test
 git diff --check
 ```
 
-Feature docs: none — a Fork metadata policy, a local Gateway metadata call, relocated progress formatting, generic adapter rendering, and focused runtime contracts define this behavior. Current sync component tests exercise the actual new formatter and literal send/edit/UTF-16 overflow paths with fake API boundaries; the full GatewayRunner metadata/topic gate remains pending on an independent reset-command conflict.
+Feature docs: none — a Fork metadata policy, a local Gateway metadata call, relocated progress formatting, generic adapter rendering, and focused runtime contracts define this behavior. Verify the formatter, GatewayRunner metadata and topic routing, and literal send/edit/UTF-16 overflow paths with fake API boundaries.
 
 Upstream status: fork-only.
 
@@ -1529,6 +1509,7 @@ Files:
 - `apps/desktop/src/store/clarify.ts` — upstream choice validation and recommendation metadata for the decision card.
 - `apps/desktop/src/components/assistant-ui/clarify/index.tsx` — desktop rendering of the card.
 - `fork_features/clarify_decision_card.py`
+- `agent/managed_worker.py`, `tests/gateway/test_managed_worker_clarify_timeout.py` — recommendations on a display copy only; the owner returns a canonical answer.
 - `tools/clarify_tool.py`
 - `gateway/run_turn_runner.py`
 - `hermes_cli/cli_modal_mixin.py`
@@ -1619,6 +1600,7 @@ Files / touchpoints:
 - `tools/browser_use_cli.py` — optional `tab_id` schema, registry forwarding and shared-browser policy seam.
 - `tests/fork/test_browser_target_selection.py` — missing selection, existing/new targets, failure stops and real host-function/registry seams with isolated I/O.
 - `tests/tools/test_browser_use_cli.py` — official browser behavior and connected/shared routing regressions.
+- `tests/tools/test_browser_use_shot.py` — default and named sessions with actual harness dispatch and simulated daemon types.
 
 Retired files / behavior:
 - `fork_features/browser_tabs.py`, `fork_features/browser_tabs_chrome.py`, `fork_features/browser_daemon.py` — legacy agent-browser driver, short IDs, daemon-generation tracking and Chrome-window display; do not restore.
@@ -1629,7 +1611,7 @@ Retired files / behavior:
 Intent / invariants:
 - The original pain is an agent navigating without inspecting/selecting the browser target and overwriting a page the user needs to retain. Native IDs, short IDs and daemon generations are means, not acceptance goals.
 - Use the official browser-harness/Browser Use engine while retaining connection to the user's configured local Chrome CDP endpoint. Do not change the installed browser or live configuration during candidate preparation.
-- On a connected/shared browser, omitting `tab_id` sends only fixed read-only tab-list code to the harness; the supplied model payload is not executed. This applies to both default and named sessions.
+- Omitting `tab_id` on a shared browser only lists tabs, in both default and named sessions. With autospawn, the same harness invocation checks the actual daemon before executing the supplied code. Only confirmed cloud runs it; local Chrome, CDP, unknown types and lookup errors only list tabs. A cloud launch request alone does not prove isolation.
 - An exact native `targetId` from the list selects that existing target before the payload. `tab_id="new"` explicitly creates a fresh blank target, never silently reusing an existing blank page.
 - Missing/closed targets, creation failure, switching failure or mismatched selection confirmation stop before the payload; there is no fallback to the current or first page.
 - Each batch states its intended target. Model code must not switch to an unrelated existing target inside the batch. This policy guards the normal tool entry, not arbitrary Python as a security sandbox or all raw CDP/terminal access.
@@ -1668,11 +1650,16 @@ Files:
 
 - `fork_features/clarify_attachment_reply.py`
 - `gateway/run_inbound.py`
-- `tools/clarify_gateway.py`
+- `gateway/run_inbound_hooks.py`, `plugins/platforms/telegram/telegram_text_photo_pairing.py`
+- `plugins/platforms/telegram/telegram_batching.py`, `plugins/platforms/telegram/telegram_group_observe.py`
+- `tests/plugins/platforms/telegram/test_text_then_photo_one_turn.py`, `tests/plugins/platforms/telegram/test_text_then_media_one_turn.py`
+- `gateway/plugin_command_choice.py`, `tests/gateway/test_plugin_command_choice.py`
+- `tests/gateway/test_telegram_documents.py`, `tests/gateway/test_telegram_caption_merge.py`
+- `approval/clarify_gateway.py`, `gateway/run_turn_runner_clarify_delivery.py` — authorized ID-bound reply settlement and delivery.
 - `tools/clarify_tool.py`
 - `tests/fork/test_clarify_attachment_reply.py`
 - `tests/gateway/test_clarify_active_session_bypass.py`
-- `tests/tools/test_clarify_gateway.py`
+- `tests/approval/test_clarify_gateway.py`
 - `docs/LOCAL_MODIFICATIONS.md`
 
 Summary:
@@ -1689,12 +1676,14 @@ What changed:
   lookup, audio transcription, agent-visible media placeholder construction,
   logging, and typing restoration. Its Clarify block now prepares those inputs
   and makes one `resolve_pending_clarify_reply` policy call.
-- `tools/clarify_gateway.py` retains numeric, label, and multi-select
+- `approval/clarify_gateway.py` retains numeric, label, and multi-select
   normalization, then uses one `attach_clarify_response_context` call. Thus
   `user_response` keeps its original string/list shape.
 - `ClarifyResponsePayload` carries the canonical response and optional context
   through the blocking callback. `clarify_tool` exposes that context as a
   separate `response_context` field only when an attachment was present.
+- For Telegram, use authored text or a successful voice transcript, not inline file contents, forwarded captions or quoted media notes. Preserve empty authored text through no-op rewrites. Media alone answers an open question; an explicit skip remains a skip. Plugin choice consumers receive the selected label without the attachment wrapper.
+- Keep authored text separate from the displayed caption through photo bursts, albums and paired group comments. A forwarded caption cannot select an option. A matching caption typed by the user still counts, even when the display deduplicates it.
 - Preserve official invalid-selection retry, prose-cancellation and native-card retirement behavior. A retiring native card displays only the canonical answer, never the attachment payload object or its internal representation; the model still receives the separate attachment context. The real call is local to `GatewayInboundMixin`; no unused `gateway.run` function alias is required.
 - Clarify media placeholders translate host cache paths with
   `to_agent_visible_cache_path()`, so Docker-backed agents receive mounted
@@ -1717,7 +1706,7 @@ Merge protection:
 - Keep empty-audio retention, slash bypass, attachment-aware resolution, and
   response-context wrapping in `fork_features/clarify_attachment_reply.py`;
   do not move those Fork decisions back into `gateway/run_inbound.py` or concatenate
-  media context before `tools/clarify_gateway.py` normalizes the response.
+  media context before `approval/clarify_gateway.py` normalizes the response.
 - Preserve until upstream's pending-Clarify interception carries agent-visible
   attachment paths in a field separate from canonical choice/text responses.
 - Do not move this after normal media processing: the active agent is blocked
@@ -1729,8 +1718,8 @@ Merge protection:
 Verification:
 
 ```bash
-.venv/bin/python -m pytest tests/fork/test_clarify_attachment_reply.py tests/gateway/test_clarify_active_session_bypass.py tests/tools/test_clarify_gateway.py tests/tools/test_clarify_tool.py -q -o 'addopts='
-.venv/bin/python -m py_compile fork_features/clarify_attachment_reply.py gateway/run_inbound.py tools/clarify_gateway.py tests/fork/test_clarify_attachment_reply.py tests/gateway/test_clarify_active_session_bypass.py tests/tools/test_clarify_gateway.py
+.venv/bin/python -m pytest tests/fork/test_clarify_attachment_reply.py tests/gateway/test_clarify_active_session_bypass.py tests/approval/test_clarify_gateway.py tests/tools/test_clarify_tool.py tests/gateway/test_telegram_documents.py tests/plugins/platforms/telegram/test_text_then_photo_one_turn.py tests/plugins/platforms/telegram/test_text_then_media_one_turn.py -q -o 'addopts='
+.venv/bin/python -m py_compile fork_features/clarify_attachment_reply.py gateway/run_inbound.py approval/clarify_gateway.py tests/fork/test_clarify_attachment_reply.py tests/gateway/test_clarify_active_session_bypass.py tests/approval/test_clarify_gateway.py
 git diff --check
 ```
 
@@ -1986,6 +1975,8 @@ Files:
 
 Summary:
 
+- Live edits use `patch` (a unique substring) rather than the removed `replace` action. Pass the whole original entry as `old_text` to change all of it. Keep transaction receipts, audit metadata, history and rollback for both single and batched writes.
+- Only an already staged, pinned legacy edit with full audit metadata may use legacy replay. Incomplete proposals stay pending; reject and recreate them with evidence, never infer missing fields.
 - Keep `MEMORY.md` / `USER.md` governance and exact per-change audit while
   adapting official storage fixes. An over-budget add must return the current
   on-disk entries, including facts committed by another session after the caller
@@ -2068,7 +2059,7 @@ Merge protection:
 Verification:
 
 ```bash
-scripts/run_tests.sh tests/agent/test_prompt_builder.py tests/agent/test_memory_write_bridge.py tests/fork/test_memory_changelog_governance.py tests/tools/test_memory_tool.py tests/tools/test_memory_tool_schema.py tests/tools/test_write_approval.py tests/agent/test_run_agent.py tests/agent/test_background_review_cache_parity.py tests/agent/test_background_review_toolset_restriction.py tests/agent/test_background_review_list_shapes.py tests/hermes_state/test_background_review_session_isolation.py tests/fork_features/test_memory_governance_boundary.py -q
+scripts/run_tests.sh tests/agent/test_prompt_builder.py tests/agent/test_memory_write_bridge.py tests/fork/test_memory_changelog_governance.py tests/tools/test_memory_tool.py tests/tools/test_memory_tool_schema.py tests/tools/test_write_approval.py tests/agent/test_run_agent.py tests/agent/test_background_review_cache_parity.py tests/agent/test_background_review_toolset_restriction.py tests/agent/test_background_review_list_shapes.py tests/persistence_sqlite/conversation_store/test_background_review_session_isolation.py tests/fork_features/test_memory_governance_boundary.py -q
 ```
 
 Feature docs: `docs/chantxu64/memory-change-governance/README.md`
@@ -2243,7 +2234,7 @@ Historical purpose:
 
 Current owner decision:
 
-- “删除吧，用官方默认的。” Successful Gateway STT uses the fixed official plain quoted transcript. Local-STT desktop submission uses the bare transcript with the official voice-turn flag. Do not restore this Fork wrapper or its old assertions during later merges.
+- “删除吧，用官方默认的。” Successful Gateway STT follows the official format: the quoted transcript and then the agent-visible audio path or the sandbox-unavailable marker (confirmed for `56560c3fe5`). Local-STT desktop submission uses the bare transcript with the official voice-turn flag. Do not restore this Fork wrapper or its old assertions during later merges.
 - Use `GatewayInboundTranscriptionMixin` through the official inheritance path. Remove the obsolete methods in `gateway/run_inbound.py` that shadow the relocated official flow, so continuous/merged-voice fixes are not bypassed.
 - Keep the fixed official empty/inaudible note, neutral failure note, configured provider and local fallback behavior unchanged. Do not change current STT config/services or the separate GPT-Live path.
 
@@ -2261,7 +2252,7 @@ Historical / retirement touchpoints:
 Validation boundary:
 
 - The new no-shadow regression failed before the retirement and passed afterward. Component tests exercise real official transcription methods with local provider fakes; no real transcription API is called.
-- Complete GatewayRunner voice regressions remain pending on independent shared-source conflicts. Desktop runtime tests are not run because this isolated candidate has no frontend test dependencies. Exact source equality with the fixed official files is a source check, not runtime proof.
+- The gateway test checks quoted text plus the audio marker; the desktop local-STT hook submits the bare transcript with `voiceTurn: true`. Run the desktop `use-composer-voice` and `use-composer-voice-stt-marker` Vitest files. No live audio service is required.
 
 Upstream status: official successful-transcript default adopted; Fork marker retired.
 
@@ -2396,14 +2387,14 @@ Status: active
 
 Date: 2026-08-16
 
-Current compatibility contract (fixed upstream `1e0c7730d791f5ce855c5c78935cfea6fb1e43a9`):
+Current compatibility contract (fixed upstream `56560c3fe5`):
 - The user approved adopting the official approval architecture and retiring Tirith.
   The removed scanner, its protocol resolver and its old tests must not be revived.
 - Preserve the Fork's current-real-user context, direct-script evidence, structured
-  Smart Approval decisions and denial/retry boundaries through the current official
+  Smart Approval decisions and official first-denial review through the current
   approval entry points. Ordinary upstream approval modes and observer fields remain.
 - The original implementation and dated validation below document provenance; their
-  Tirith-specific statements are superseded by this contract, not current requirements.
+  Tirith and repeat-denial statements are historical only.
 
 Current context contract (2026-11-05, supersedes the latest-turn-only context below):
 - Authorization evidence is a chronological history built from the messages still in
@@ -2436,30 +2427,30 @@ Files:
 - `fork_features/__init__.py`
 - `fork_features/approval/__init__.py`
 - `fork_features/approval/policy.py`
+- `fork_features/approval/user_context.py` — after provenance checks, use the host’s original typed ask for both live and replayed multimodal turns. An empty image-only ask authorizes nothing; appended gateway and plugin notes are not user input.
 - `fork_features/approval/runtime.py`
 - `fork_features/approval/script_evidence.py`
 - `fork_features/approval/smart_review.py`
-- `fork_features/approval/retry_policy.py`
+- `approval/gate.py` — official first-denial human review and deterministic restrictions.
 - `agent/agent_runtime_helpers.py`
 - `agent/conversation_compression.py`
 - `agent/tool_executor.py`
 - `model_tools.py`
-- `tools/approval.py`
-- `tools/approval_context.py`
-- `tools/approval_smart.py`
+- `approval/context.py`
+- `approval/smart.py`
 - `tools/terminal_tool.py`
 - `tools/code_execution_tool.py`
 - `tests/fork_features/approval/test_policy_boundary.py`
 - `tests/fork_features/approval/test_runtime.py`
 - `tests/fork_features/approval/test_smart_approval_context.py`
-- `tests/tools/test_denial_retry_escalation.py`
-- `tests/tools/test_denial_circuit_breaker.py`
-- `tests/tools/test_smart_approval_injection.py`
-- `tests/tools/test_smart_approval_policy.py`
+- `tests/fork_features/approval/test_gate_integration.py`
+- `tests/approval/test_denial_circuit_breaker.py`
+- `tests/approval/test_smart_approval_injection.py`
+- `tests/approval/test_smart_approval_policy.py`
 - `tests/tools/test_execute_code_approval_cluster.py`
 - `tests/fork_features/approval/test_script_evidence.py`
 - `tests/fork_features/approval/test_smart_review.py`
-- `tests/fork_features/approval/test_retry_policy.py`
+- `tests/fork_features/approval/test_script_entrypoints.py`
 - `tests/hermes_cli/test_gateway_restart_loop.py`
 - `tests/agent/test_run_agent.py`
 - `docs/chantxu64/current-turn-smart-approval/README.md`
@@ -2471,12 +2462,7 @@ Summary:
   using the complete latest real user-authored turn without character truncation, all completed Clarify
   question/answer pairs after that turn, the action about to run, and bounded
   best-effort contents of directly executed entry scripts plus explicitly
-  named local Python files. A first Smart Review
-  denial exposes one text-similar retry route. Existing legal release mechanisms
-  and a later Smart `approve` remain effective; only a second current `deny`
-  consumes the similar state and falls back to one-shot human approval. A denial
-  or timeout on that repeat card is final for similar repeat actions in the turn
-  without changing ordinary approval behavior.
+  named local Python files. Use the official human-review path on the first eligible Smart denial. Hard blocks and unavailable review routes do not grant permission. Do not reintroduce a second denial, text similarity, or a Fork denial latch. The Fork supplies conversation evidence, script inspection and structured assessment; the official gate owns authorization, transport, retry and persistence.
 
 What changed:
 
@@ -2546,9 +2532,7 @@ What changed:
   allowlist entry.
 - `fork_features/approval/policy.py` is the only public Fork Smart Approval
   facade. It owns the request-local context, latest-real-turn/Clarify composition,
-  structured reviewer access, bounded direct-script evidence access, and same-turn
-  retry state. The evidence, reviewer, and retry modules remain internal Policy
-  implementation and do not import approval/Terminal/`execute_code` hosts.
+  structured reviewer access and bounded script evidence. It does not own denial state.
 - `agent/tool_executor.py` keeps the thin adapter that injects the conversation
   subsystem's canonical real-user classifiers into the Fork context builder, and
   binds that context around both the sequential and concurrent production tool
@@ -2559,43 +2543,8 @@ What changed:
   structured auxiliary-client invocation, language selection and policy assembly.
   It reads official auxiliary/config interfaces but never imports the approval gate.
   Terminal and `execute_code` import evidence readers from this defining module.
-- `tools/approval.py` binds gate-owned retry identity/locking to that runtime and
-  retains deterministic floors, YOLO/mode/allowlists, Tirith warning keys, verdict
-  execution, human approval transport, persistence, observability, and fail-closed.
-- Official split runtime state is read from `tools/approval_context.py`;
-  `tools/approval_smart.py` retains official fallback/observer behavior. Structured
-  model-call tests patch `fork_features.approval.runtime.call_approval_llm`, while
-  gate tests still exercise the live sequential/concurrent production entries.
-- On the first Smart denial, the agent is told it may submit the same or a
-  textually similar operation again only when it remains necessary. Candidates
-  are scoped to the same session, verified user turn, and tool kind. Exact
-  whitespace-normalized text matches; otherwise a bounded first/last 8,192
-  characters use `SequenceMatcher(autojunk=False)` with a `0.86` threshold.
-- The second actual action follows the current normal approval path. YOLO/
-  mode-off, existing valid allowlists/session approvals, and a current Smart
-  `approve` release it normally; a current `escalate` keeps ordinary manual
-  approval behavior. Only a second current Smart `deny` consumes a text-similar
-  first-denial state and routes the current command or complete Python source to
-  the fresh one-shot fallback. Similarity does not prove semantic equivalence,
-  reuse authorization, or inspect shell tokens, paths, targets, ASTs, here-doc
-  structure, indentation, or effects.
-- One-shot retry approval disables session/permanent capabilities on bound
-  Gateway callbacks. A client response of `session` or `always` cannot persist
-  this approval. Without a live notify callback the route fails closed with
-  `approval_unavailable`, queues no dead pending request, and retains the retry
-  state so a later same-action request can reach a newly registered callback.
-- Only a denial or timeout from the repeat one-shot card creates the same-turn
-  similar-action latch. Ordinary manual approval, an ordinary first Smart
-  `escalate`, and selected approval transports retain their prior denial and
-  timeout behavior. Both a real session identifier and a real turn identifier
-  are required, and the state is deliberately in-memory only.
-- When the current execution context has no one-shot human route, the fixed
-  denial text reports that unavailable route directly; it no longer claims that
-  no verified user turn exists.
-- Gateway restart/stop remains a deterministic hard block in the running
-  Gateway. Repeating it does not create an approval card and does not execute
-  the lifecycle action. Computer Use, Cron, cross-tool intent tracking, and
-  cross-process retry persistence are outside this behavior.
+- Use the official human-review path on the first eligible Smart denial. Hard blocks and unavailable review routes do not grant permission. Do not reintroduce a second denial, text similarity, or a Fork denial latch. The Fork supplies conversation evidence, script inspection and structured assessment; the official gate owns authorization, transport, retry and persistence.
+- `approval/smart.py` integrates structured evidence; `approval/context.py` carries request state. Test both sequential and concurrent dispatch.
 - The feature intentionally omits file hashes/version binding, external
   dependency graphs, ordinary-import following, non-literal dynamic dependency
   analysis, and cross-tool semantic same-result tracking.
@@ -2620,32 +2569,24 @@ Maintenance evidence for the Policy boundary:
 
 Why it matters:
 
-- The approval flow should judge actual outcomes and current authorization, not
-  require complete static source visibility. At the same time, an automatic
-  denial must not trigger wasteful command rewrites or alternate-tool bypass
-  attempts: an existing valid release remains effective, while a repeat that is
-  still denied can reach the user once; a real user denial ends that fallback
-  scope for the turn.
+- Assess actual risk and authorization without requiring complete static visibility. Use the official review card rather than rewriting commands to trigger another judgment.
 
 Merge protection:
 
 - Preserve when upstream Smart Approval cannot consume the session-history
   authorization boundary (user messages, Clarify, and untrusted tool calls only), structured risk and authorization fields, bounded
   direct-script evidence across terminal and `execute_code`, localized approval
-  presentation, first-Smart-denial/legal-release priority/second-denial
-  text-similar one-shot fallback, repeat-card-only same-turn denial latching, the
-  unchanged Gateway lifecycle hard block, Fork policy separation, or
-  protocol-validated Tirith resolution.
+  presentation and the official deterministic restrictions and review path.
 - Drop when upstream provides equivalent request isolation, direct-entry-script
   context without fail-closed source gaps, package-managed development-tool
-  handling, structured outcomes, language-aware presentation, compatible-scanner
-  selection, text-only denial retry/repeat-card-denial semantics, and
-  one-operation persistence behavior with matching regressions.
+  handling, structured outcomes, language-aware presentation and first-denial review.
 - Ask the user when upstream uses a different conversation-history scope, omits Clarify
   question scope, treats all high risk as denial, or recursively analyzes a
   materially larger dependency surface.
 
-Verification:
+Verification: `scripts/run_tests.sh tests/fork_features/approval tests/approval/test_approval.py tests/agent/test_terminal_approval_batch.py tests/tools/test_write_approval.py`
+
+Historical verification only (retired retry and scanner tests below are not current gates):
 
 - 2026-08-24 post-correction route tests: 11 legal-release-versus-forced-one-shot tests failed before the withdrawal and passed afterward.
 - Focused Fork/retry/Terminal/`execute_code`/context regression: `113 passed`.
@@ -2722,7 +2663,7 @@ the pending body while keeping Fork script evidence.
 
 Feature docs: `docs/chantxu64/current-turn-smart-approval/README.md`
 
-Upstream status: fork-only.
+Upstream status: partially upstreamed. Official denial handling accepted; evidence integration retained.
 
 ### 29. Provider-native long-task continuity Request Fork
 
@@ -2732,6 +2673,7 @@ Upstream status: fork-only.
 Status: active fork maintenance; owner confirmed preservation in the isolated upgrade candidate on 2026-10-29. The candidate is not deployed; full upgraded host/plugin continuity verification remains pending.
 
 Current merge boundary:
+- The prepared request is built on private state, without committing a persistent turn, consuming one-shot controls or recording an actual send. Physical capture occurs at the SDK boundary and must not block sending. Pass the original per-turn system addition to compression, never the assembled prompt.
 - Current sync follows the relocated official reset lifecycle in `gateway/run_turn_persistence.py`: restore persistent context with exact old/new physical identities before the fresh-session FIFO is released, including deferred authority resets. Preserve the immediate user-facing failure warning and the disabled-plugin no-warning case. The private rotate helper returns recovery status alongside the entry; all known callers are mapped. Do not retain the old overriding reset flow on `GatewayTurnMixin`, which would bypass upstream queued-message and deferred-reset safeguards.
 - Preserve exact pre-compression request capture, checkpoint preparation before commit, terminal cleanup for committed/failed/superseded attempts, and verified reset-context persistence/readback with exact old/new session identifiers.
 - Keep required `on_compression_start`, `on_compression_prepare_commit`, `on_compression_finish` and `on_session_reset_complete` hooks, RequestForkService and its plugin context property. Accept official `post_compaction` and `on_session_delete` notifications alongside them; an after-success observer cannot replace a before-commit directive or a failure receipt.
@@ -2741,7 +2683,9 @@ Date: 2026-08-28; persistent delivery redesign 2026-08-30
 
 Files:
 
-- `agent/compression_facade.py` — `_compress_context` forwarder; carries `request_fork` and
+- `agent/turn_preflight_gate.py`, `agent/turn_preflight.py`, `agent/turn_api_request.py`, `agent/codex_persistent_turn.py` — pre-send preview and isolation.
+- `fork_features/request_fork/wire.py`, `agent/turn_api_call.py`, `agent/codex_runtime.py` — attempt-scoped capture.
+- `agent/compaction/compression_facade.py` — `_compress_context` forwarder; carries `request_fork` and
   `request_fork_rematerializer` through to `compress_context`.
 - `gateway/run_voice.py`
 - `tests/fork_features/test_runtime_context_boundaries.py`
@@ -2881,6 +2825,7 @@ What changed:
   plugin middleware; if compression runs instead of sending that parent, the
   outer loop rebuilds the main request without consuming provider retry budget
   or losing the one-shot user-initiated flag.
+  The unsent preview runs no request middleware and records no send. The rebuilt request runs middleware once per attempt; a rejection must not reach the provider. Check manual reuse and two-turn replay at the serialized SDK boundary in `tests/fork_features/test_manual_request_fork.py`.
 - Provider 413/context-overflow recovery freezes the actual request after request
   and execution middleware, Relay mutation, final preflight, and streaming flag
   insertion at the physical provider-call boundary, and labels it `failed_wire`.
@@ -3071,7 +3016,7 @@ deltas are expected in these areas:
   - `agent/memory_manager.py`
   - `agent/memory_provider.py`
   - `hermes_state.py`
-  - `tests/hermes_state/test_hermes_state.py`
+  - `tests/persistence_sqlite/conversation_store/test_transcript_reads.py`
   - `tests/agent/test_memory_session_switch.py`
   - `tests/fork/test_hindsight_rewind.py`
   - `cli.py`
@@ -3082,12 +3027,12 @@ deltas are expected in these areas:
 - Custom STT API plugin:
   - `plugins/qwen_stt/plugin.yaml`
   - `plugins/qwen_stt/__init__.py`
-  - `tools/transcription_tools.py`
+  - `speech/transcription/transcriber.py`
   - `agent/transcription_registry.py`
   - `tests/fork/test_custom_stt.py`
   - `tests/fork/test_qwen_stt_plugin.py`
-  - `tests/tools/test_transcription.py`
-  - `tests/tools/test_transcription_dotenv_fallback.py`
+  - `tests/speech/test_transcription.py`
+  - `tests/speech/test_transcription_dotenv_fallback.py`
   - `docs/LOCAL_MODIFICATIONS.md`
 - Removed custom Qwen/custom HTTP TTS regression:
   - `tests/fork/test_custom_tts_removed.py`
@@ -3127,7 +3072,7 @@ deltas are expected in these areas:
   - `model_tools.py`
   - `tools/approval_context.py`
   - `tools/approval.py`
-  - `tools/approval_smart.py`
+  - `approval/smart.py`
   - `tools/tirith_security.py`
   - `tools/terminal_tool.py`
   - `tools/code_execution_tool.py`
@@ -3135,9 +3080,9 @@ deltas are expected in these areas:
   - `tests/fork_features/approval/test_runtime.py`
   - `tests/fork_features/approval/test_smart_approval_context.py`
   - `tests/tools/test_denial_retry_escalation.py`
-  - `tests/tools/test_denial_circuit_breaker.py`
-  - `tests/tools/test_smart_approval_injection.py`
-  - `tests/tools/test_smart_approval_policy.py`
+  - `tests/approval/test_denial_circuit_breaker.py`
+  - `tests/approval/test_smart_approval_injection.py`
+  - `tests/approval/test_smart_approval_policy.py`
   - `tests/tools/test_execute_code_approval_cluster.py`
   - `tests/tools/test_tirith_security.py`
   - `tests/fork_features/approval/test_script_evidence.py`
@@ -3175,7 +3120,7 @@ deltas are expected in these areas:
   - `run_agent.py`
   - `gateway/run.py`
   - `gateway/session_transcript.py`
-  - `hermes_state_messages.py`
+  - `persistence/conversation/messages.py`
   - `gateway/slash_commands.py`
   - `hermes_cli/cli_commands_mixin.py`
   - `tests/agent/test_api_content_sidecar.py`
@@ -3204,11 +3149,11 @@ deltas are expected in these areas:
 - Clarify attachment reply context:
   - `fork_features/clarify_attachment_reply.py`
   - `gateway/run_inbound.py`
-  - `tools/clarify_gateway.py`
+  - `approval/clarify_gateway.py`
   - `tools/clarify_tool.py`
   - `tests/fork/test_clarify_attachment_reply.py`
   - `tests/gateway/test_clarify_active_session_bypass.py`
-  - `tests/tools/test_clarify_gateway.py`
+  - `tests/approval/test_clarify_gateway.py`
 - Auditable autonomous built-in memory governance:
   - `tools/memory_tool.py`
   - `fork_features/memory_governance.py`
@@ -3450,63 +3395,29 @@ Source boundary: logical-only
 
 Files:
 
-- `plugins/platforms/telegram/adapter.py` — upstream seam in `_record_polling_progress`: when the first
-  `getUpdates` round trip of a polling generation clears a degraded send path, schedules the existing
-  `_redeliver_failed_obligations_for_platform` through the Gateway's `_retain_background_task`, logging failures.
-- `gateway/platforms/base.py` — upstream seam in `_finalize_delivery_obligation`: replays once after a late
-  `mark_failed` when that health edge beat the write, for the same adapter only if it is Telegram, not
-  degraded, and its current polling progress event is set.
-- `gateway/run_startup.py` — Fork addition in `_redeliver_claimed_obligations`: a runtime replay refused
-  again with a reconnect-only error releases its claim (attempt refunded) instead of `mark_failed`.
-- `tests/gateway/test_delivery_ledger.py` — upstream real-SQLite race test and Discord negative test, plus
-  two Fork tests for the refund.
-- `tests/gateway/test_telegram_polling_health_confirmation.py` — upstream tests appended to the official file.
+- `plugins/platforms/telegram/telegram_send_path_recovery.py` — official in-place recovery and late settlement sweep.
+- `plugins/platforms/telegram/adapter.py` — mark a degraded-path rejection before any Telegram API call.
+- `gateway/run_startup.py` — release a native runtime claim only for a proven pre-dispatch refusal.
+- `plugins/platforms/telegram/telegram_replacement.py`, `plugins/platforms/telegram/telegram_media_flood.py` — bounded same-profile handoff before local file upload.
+- `tests/gateway/test_delivery_ledger.py`, `tests/gateway/test_relay_obligation_routing.py` — real ledger, ambiguous errors and platform isolation.
+- `tests/gateway/test_telegram_send_path_recovery_sweep.py`, `tests/gateway/test_telegram_send_reconnect_wait.py` — late writes, coalescing, ownership and attachment preservation.
 
 Intent / invariants:
 
-Before this unit a final reply rejected with `send_path_degraded` stayed `failed` until the next Gateway
-restart whenever Telegram recovered without the adapter object being replaced, because the runtime
-redelivery sweep was wired only to adapter replacement. Reported case: a reply failed at 15:57 and was
-delivered at 20:34 by the boot sweep, with the "gateway restarted" banner.
-
-- Replay happens only after a confirmed getUpdates round trip of the current polling generation, only for
-  Telegram on the same adapter; other platforms keep the replacement-adapter rule (a disconnected Discord
-  client must not replay).
-- Claims stay atomic and scoped by (platform, profile): `_owner_profile=None` and ledger `'default'` are
-  equivalent; each Bot claims only its own rows. No duplicate send. Every runtime replay still carries a
-  visible "may be a duplicate" marker.
-- The replay task is owned by the Gateway background-task set and its failure is logged, never silent.
-- Fork refund: a replay refused again with `send_path_degraded` (platform never saw the request) must not
-  spend an attempt, otherwise a flapping path reaches `abandoned` after 3 cycles, which the boot sweep
-  never recovers. Any other error still spends the attempt; the 3-attempt cap and 24h expiry are unchanged.
-- Replayed replies are not tied to the current session. `/new` / `/reset` do not retire them (entry 21's
-  owner decision to follow official behavior stands). Replay now happens within minutes instead of at the
-  next restart, so such a reply can appear after a reset more often.
-- Known gaps, not fixed: no timestamp is added to the replayed reply; polling recovery does not prove the
-  send path works (the refund covers the refusal case); live behavior against a real network outage was not
-  reproduced.
+- Adopt the official recovery edge, coalesced sweeps and late-ledger-write handling. Do not add a second polling callback. Preserve the official claim, duplicate-warning, expiry and reset semantics (including possible delivery after `/new`).
+- Only a Telegram runtime claim sent through the native Telegram adapter with both `send_path_degraded` and the explicit `telegram_refused_before_dispatch` flag gets the Fork refund. Error text alone is insufficient. A timeout or a real API failure consumes the attempt. Never apply the Telegram rule to Relay or another transport; their own rules stay upstream.
+- A disconnected document upload can wait for the same adapter or a same-profile replacement before dispatch. Preserve bytes, filename, caption, chat/topic, reply and notification settings. Never borrow the primary Bot for a secondary profile or retry a write with unknown outcome here.
 
 Merge decision:
 
-- Preserve when: upstream has not merged #146731 or an equivalent fix for NousResearch/hermes-agent#123898 /
-  #146794.
-- Drop when: upstream merges #146731 or an equivalent and its behavior covers every invariant above. Then
-  drop the two seams and keep only what upstream does not cover (the refund, if still missing); re-run the
-  verification below.
-- Ask user when: upstream's fix differs in trigger point, platform scope, attempt-refund rule or profile
-  normalisation (`retry_not_before`, `sweep_failed_for_runtime`), or changes the replay marker.
+- Preserve when: upstream lacks a bounded same-profile attachment handoff or spends attempts on proven pre-dispatch refusals.
+- Drop when: equivalent protections and negative tests exist upstream. Do not restore the former custom polling callback or reset filter.
+- Ask user when: a change would alter recipient isolation, retry accounting, duplicate handling or the lifetime of an obligation.
 
 Verification:
 
 ```bash
-# Use the checkout's .venv Python with an isolated HERMES_HOME; scripts/run_tests.sh rebuilds the
-# environment on this machine and trips the real-home guard, so it was not used for this entry.
-cd ~/.hermes/hermes-agent && env -u HERMES_HOME TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 \
-  .venv/bin/python -m pytest tests/gateway/test_delivery_ledger.py \
-  tests/gateway/test_telegram_polling_health_confirmation.py \
-  tests/gateway/test_telegram_polling_progress.py tests/gateway/test_telegram_send_path_health.py \
-  tests/gateway/test_telegram_network_reconnect.py tests/gateway/test_queued_final_ledger.py \
-  tests/gateway/test_restart_redelivery_dedup.py -q -p no:cacheprovider
+scripts/run_tests.sh tests/gateway/test_delivery_ledger.py tests/gateway/test_relay_obligation_routing.py tests/gateway/test_telegram_send_path_recovery_sweep.py tests/gateway/test_telegram_send_reconnect_wait.py tests/gateway/test_telegram_polling_health_confirmation.py tests/gateway/test_telegram_send_path_health.py tests/gateway/test_queued_final_ledger.py tests/gateway/test_restart_redelivery_dedup.py
 ```
 
 Result at entry time: 18 ledger / Telegram-recovery files, baseline 159 passed / 3 skipped / 0 failed;
@@ -3515,8 +3426,7 @@ refund branch. A read-only independent review (Opus 5.5) found no blocking issue
 raised the abandoned-attempt case, which the refund addresses. Candidate source verification only: takes
 effect after a Gateway restart.
 
-Upstream status: candidate exists `NousResearch/hermes-agent#146731` (open, community-authored, no
-maintainer approval; head `208ea188529a972b049cc2202e02ad44e13c9110`); issues #123898 and #146794 open.
+Upstream status: partially upstreamed; official recovery accepted at `56560c3fe5`, pre-dispatch protection and attachment handoff retained.
 
 Last validated: upstream `122fc40fb0` (fetched 2026-11-07, 476 commits ahead of the Fork base); Fork `ec29d77328`.
 
