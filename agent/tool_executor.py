@@ -92,7 +92,6 @@ _pairing_tool_call_id = coalesce_tool_call_id  # canonical id used by the persis
 
 def build_smart_approval_context(messages: list) -> dict[str, Any]:
     from fork_features.approval.user_context import build_context
-
     return build_context(messages)
 
 

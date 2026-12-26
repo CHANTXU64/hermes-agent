@@ -98,8 +98,9 @@ def _read(agent, store, sid):
         delta = len(fresh) == stamp.active_count - prev.active_count
     if not delta:
         fresh = repo.read_transcript(sid, TranscriptRead(view=TranscriptView.DISPLAY, include_lineage=True))
-    inherited = old.inherited if delta else _branch_sources(store, (stamp.lineage_ids or (sid,))[0])
-    excluded = set(old.excluded) if delta else set()
+    cached = old if delta else None
+    inherited = cached.inherited if cached else _branch_sources(store, (stamp.lineage_ids or (sid,))[0])
+    excluded = set(cached.excluded) if cached else set()
     originals = {}
     if not delta and repo.transcript_cursor_state(sid, stamp.max_active_id, stamp.lineage_ids)[1]:
         # DISPLAY prefers the live summary carrier. Only an archived original
@@ -107,7 +108,7 @@ def _read(agent, store, sid):
         # delimited by model-written markers or the cached provider payload.
         wanted = {(r.role, r.message_uid): r for r in fresh if r.compressed_summary and r.message_uid}
         for segment in stamp.lineage_ids:
-            archived = TranscriptRead(view=TranscriptView.ALL, tool_preview_chars=1, extra_whole_tool_names=("clarify",))
+            archived = TranscriptRead(view=TranscriptView.ALL, tool_preview_chars=1, extra_whole_tool_names=frozenset({"clarify"}))
             for row in repo.read_transcript(segment, archived):
                 # A resumed window can keep only UIDs, without local row ids.
                 if row.visibility == RowVisibility.REWOUND and row.message_uid:
@@ -117,8 +118,8 @@ def _read(agent, store, sid):
                         row.visibility in (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.REWOUND) and
                         _carried_original(row, wanted[key])):
                     originals[key] = row
-    pending = set(old.pending) if delta else set()
-    rows = list(old.rows) if delta else []
+    pending = set(cached.pending) if cached else set()
+    rows = list(cached.rows) if cached else []
     for shown in fresh:
         item = originals.get((shown.role, shown.message_uid), shown) if shown.compressed_summary else shown
         if (item.compressed_summary or item.display_kind == CONTENT_REFUSED_DISPLAY_KIND or

@@ -2669,11 +2669,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if await sessions.get(fork_id) is not None:
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
 
-        # CLI /branch semantics: create the child, then end the original as branched (child first, so
-        # a failed create never leaves the source ended with no fork, #11030).
-        # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created
-        # first, the timestamp fallback in _BRANCH_CHILD_SQL (child.started_at >= parent.ended_at) no
-        # longer holds, and an unmarked child would vanish from default session listings.
+        # As in CLI /branch, create the child first so a failed fork leaves the source open (#11030).
+        # The child predates parent.ended_at, so listings need the explicit _branched_from marker
+        # written by SessionLineageKind.BRANCH instead of the timestamp fallback.
         await sessions.create(NewSession(
             session_id=fork_id, source="api_server", model=source.get("model"),
             system_prompt=source.get("system_prompt"), parent_session_id=source_id,
